@@ -116,6 +116,7 @@ describe('memory facade', () => {
 		expect(captured.claims.map((entry) => entry.id)).toEqual(['claim-1', 'claim-3', 'claim-2'])
 		expect(captured.supports).toEqual(fixture.supports)
 		expect(captured.grounds).toEqual(fixture.grounds)
+		expect(captured.watermarks).toEqual(fixture.watermarks)
 
 		await expectMemoryErrorCode(
 			() => Reflect.apply(memory.restore, memory, [{ bad: true }]),
@@ -131,6 +132,7 @@ describe('memory facade', () => {
 			episodes: [],
 			supports: [],
 			grounds: [],
+			watermarks: [],
 		})
 		await memory.restore(fixture)
 		expect((await memory.recall({ subjects: ['alice'] })).claims).toHaveLength(1)
@@ -158,6 +160,7 @@ describe('memory facade', () => {
 						episodes: [],
 						supports: [],
 						grounds: [],
+						watermarks: [],
 					},
 				]),
 			'SNAPSHOT',
@@ -196,7 +199,7 @@ describe('memory facade', () => {
 		await parented.destroy()
 		await restoredParented.destroy()
 
-		// R1-M5: removing a parent then re-adding the deleted name refuses cyclic parent links.
+		// R1-M5: removing a parent then re-adding the deleted name issues a fresh version, so no cyclic parent link forms.
 		const cyclicCheck = createMemory()
 		const cycX1 = await cyclicCheck.artifacts.add({
 			category: 'c',
@@ -212,17 +215,14 @@ describe('memory facade', () => {
 			payload: {},
 		})
 		expect(await cyclicCheck.artifacts.remove({ category: 'c', name: 'x' })).toBe(true)
-		await expectMemoryErrorCode(
-			() =>
-				cyclicCheck.artifacts.add({
-					category: 'c',
-					name: 'x',
-					hash: 'h2',
-					parent: cycY1.id,
-					payload: {},
-				}),
-			'VALUE',
-		)
+		const cycX2 = await cyclicCheck.artifacts.add({
+			category: 'c',
+			name: 'x',
+			hash: 'h2',
+			parent: cycY1.id,
+			payload: {},
+		})
+		expect(cycX2.version).toBe(2)
 		const cycSnap = await cyclicCheck.snapshot()
 		expect(isMemorySnapshot(cycSnap)).toBe(true)
 		const cycRestored = createMemory()
@@ -230,35 +230,48 @@ describe('memory facade', () => {
 		await cyclicCheck.destroy()
 		await cycRestored.destroy()
 
+		// A dangling parent that names the id the next add would issue still refuses a cyclic lineage.
 		const chainCycle = createMemory()
-		const chA = await chainCycle.artifacts.add({
-			category: 'c',
-			name: 'a',
-			hash: 'h1',
-			payload: {},
+		await chainCycle.restore({
+			artifacts: [
+				{
+					id: '["c","b",1]',
+					category: 'c',
+					name: 'b',
+					version: 1,
+					hash: 'h1',
+					parent: '["c","a",1]',
+					payload: {},
+					time: 1,
+				},
+				{
+					id: '["c","d",1]',
+					category: 'c',
+					name: 'd',
+					version: 1,
+					hash: 'h1',
+					parent: '["c","b",1]',
+					payload: {},
+					time: 2,
+				},
+			],
+			claims: [],
+			edges: [],
+			episodes: [],
+			supports: [],
+			grounds: [],
+			watermarks: [
+				{ category: 'c', name: 'b', version: 1 },
+				{ category: 'c', name: 'd', version: 1 },
+			],
 		})
-		const chB = await chainCycle.artifacts.add({
-			category: 'c',
-			name: 'b',
-			hash: 'h1',
-			parent: chA.id,
-			payload: {},
-		})
-		const chD = await chainCycle.artifacts.add({
-			category: 'c',
-			name: 'd',
-			hash: 'h1',
-			parent: chB.id,
-			payload: {},
-		})
-		expect(await chainCycle.artifacts.remove({ category: 'c', name: 'a' })).toBe(true)
 		await expectMemoryErrorCode(
 			() =>
 				chainCycle.artifacts.add({
 					category: 'c',
 					name: 'a',
 					hash: 'h2',
-					parent: chD.id,
+					parent: '["c","d",1]',
 					payload: {},
 				}),
 			'VALUE',
@@ -476,5 +489,74 @@ describe('memory facade', () => {
 		expect(committedClaim.field).toEqual(['profile', 'meta'])
 		expect(committedClaim.value).toEqual({ note: 'initial' })
 		await blocked.destroy()
+	})
+
+	it('emits watermarks sorted by category then name and keeps a pair whose artifacts were all removed', async () => {
+		const memory = createMemory()
+		await memory.artifacts.add({ category: 'b', name: 'z', hash: 'h1', payload: {} })
+		await memory.artifacts.add({ category: 'a', name: 'y', hash: 'h1', payload: {} })
+		await memory.artifacts.add({ category: 'a', name: 'x', hash: 'h1', payload: {} })
+		await memory.artifacts.add({ category: 'a', name: 'x', hash: 'h2', payload: {} })
+		await memory.artifacts.remove({ category: 'a', name: 'y' })
+		const snapshot = await memory.snapshot()
+		expect(snapshot.watermarks).toEqual([
+			{ category: 'a', name: 'x', version: 2 },
+			{ category: 'a', name: 'y', version: 1 },
+			{ category: 'b', name: 'z', version: 1 },
+		])
+		expect(snapshot.artifacts.map((entry) => entry.id)).toEqual([
+			'["a","x",1]',
+			'["a","x",2]',
+			'["b","z",1]',
+		])
+		expect(isMemorySnapshot(snapshot)).toBe(true)
+		expect(snapshot.watermarks.every((entry) => !('id' in entry))).toBe(true)
+
+		const restored = createMemory()
+		await restored.restore(snapshot)
+		expect(await restored.snapshot()).toEqual(snapshot)
+		const next = await restored.artifacts.add({ category: 'a', name: 'y', hash: 'h9', payload: {} })
+		expect(next.version).toBe(2)
+		await memory.destroy()
+		await restored.destroy()
+	})
+
+	it('matches a fresh store snapshot after clear and restarts versions at one', async () => {
+		const fresh = createMemory()
+		const freshSnapshot = await fresh.snapshot()
+		const memory = createMemory({ snapshot: createMemoryDeepSnapshotFixture() })
+		await memory.artifacts.add({ category: 'recipe', name: 'auto', hash: 'h3', payload: { n: 3 } })
+		await memory.artifacts.remove({ category: 'recipe', name: 'auto' })
+		expect((await memory.snapshot()).watermarks).toEqual([
+			{ category: 'recipe', name: 'auto', version: 3 },
+		])
+		await memory.clear()
+		expect(await memory.snapshot()).toEqual(freshSnapshot)
+		const restarted = await memory.artifacts.add({
+			category: 'recipe',
+			name: 'auto',
+			hash: 'h1',
+			payload: {},
+		})
+		expect(restarted.version).toBe(1)
+		await fresh.destroy()
+		await memory.destroy()
+	})
+
+	it('replaces watermarks on restore so an older snapshot can issue earlier version numbers again', async () => {
+		const memory = createMemory()
+		await memory.artifacts.add({ category: 'recipe', name: 'auto', hash: 'h1', payload: { n: 1 } })
+		const older = await memory.snapshot()
+		await memory.artifacts.add({ category: 'recipe', name: 'auto', hash: 'h2', payload: { n: 2 } })
+		await memory.restore(older)
+		expect((await memory.snapshot()).watermarks).toEqual(older.watermarks)
+		const reissued = await memory.artifacts.add({
+			category: 'recipe',
+			name: 'auto',
+			hash: 'h2',
+			payload: { n: 2 },
+		})
+		expect(reissued.version).toBe(2)
+		await memory.destroy()
 	})
 })

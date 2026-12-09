@@ -366,13 +366,16 @@ export class MemoryStore implements MemoryStoreInterface {
 		) {
 			return hydrateMemoryArtifact(latest)
 		}
-		if (latest !== undefined && latest.version >= Number.MAX_SAFE_INTEGER) {
+		const watermarks = storage.table('watermarks')
+		const watermarkId = JSON.stringify([input.category, input.name])
+		const issued = Math.max((await watermarks.get(watermarkId))?.version ?? 0, latest?.version ?? 0)
+		if (issued >= Number.MAX_SAFE_INTEGER) {
 			throw new MemoryError('Artifact version exceeded maximum safe integer', {
 				code: 'LIMIT',
-				context: { category: input.category, name: input.name, version: latest.version },
+				context: { category: input.category, name: input.name, version: issued },
 			})
 		}
-		const version = latest === undefined ? 1 : latest.version + 1
+		const version = issued + 1
 		const id = JSON.stringify([input.category, input.name, version])
 		if (input.parent !== undefined) {
 			const seen = new Set<string>()
@@ -402,6 +405,10 @@ export class MemoryStore implements MemoryStoreInterface {
 			time: this.now(),
 		}
 		await table.add(row, options)
+		await watermarks.set(
+			{ id: watermarkId, category: input.category, name: input.name, version },
+			options,
+		)
 		defer(() => {
 			this.#emitters.artifacts.emit('add', id)
 		})
@@ -774,6 +781,17 @@ export class MemoryStore implements MemoryStoreInterface {
 				options,
 			)
 		}
+		if (snapshot.watermarks.length > 0) {
+			await storage.table('watermarks').add(
+				snapshot.watermarks.map((entry) => ({
+					id: JSON.stringify([entry.category, entry.name]),
+					category: entry.category,
+					name: entry.name,
+					version: entry.version,
+				})),
+				options,
+			)
+		}
 		const maxSeeded = computeMemoryMaximumTimestamp([
 			...snapshot.artifacts.map((entry) => entry.time),
 			...snapshot.claims.flatMap((entry) => [entry.time, entry.retired]),
@@ -790,6 +808,7 @@ export class MemoryStore implements MemoryStoreInterface {
 		await storage.table('edges').clear()
 		await storage.table('claims').clear()
 		await storage.table('artifacts').clear()
+		await storage.table('watermarks').clear()
 	}
 
 	async #activeClaimsOnSubject(
@@ -865,6 +884,7 @@ export class MemoryStore implements MemoryStoreInterface {
 					'episodes',
 					'supports',
 					'grounds',
+					'watermarks',
 				]
 				for (const name of tables) {
 					const existing = await storage.table(name).records({ limit: 1 }, options)

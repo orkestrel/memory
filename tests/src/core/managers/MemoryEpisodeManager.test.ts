@@ -1,6 +1,10 @@
 import { createMemory } from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { expectMemoryErrorCode } from '../../../setup.js'
+import {
+	createMemoryEpisodeWindowSnapshot,
+	expectMemoryErrorCode,
+	listMemoryEpisodeIds,
+} from '../../../setup.js'
 
 describe('memory episode manager', () => {
 	it('records append-only episodes, filters by session and category, and emits add events', async () => {
@@ -45,6 +49,70 @@ describe('memory episode manager', () => {
 				}),
 			'VALUE',
 		)
+		await memory.destroy()
+	})
+
+	it('keeps episodes inside an inclusive since/until window at the exact time and yields none when since exceeds until', async () => {
+		const memory = createMemory()
+		await memory.restore(createMemoryEpisodeWindowSnapshot())
+		expect(await listMemoryEpisodeIds(memory, { since: 20 })).toEqual(['b', 'c', 'd'])
+		expect(await listMemoryEpisodeIds(memory, { until: 20 })).toEqual(['a', 'b', 'c'])
+		expect(await listMemoryEpisodeIds(memory, { since: 20, until: 20 })).toEqual(['b', 'c'])
+		expect(await listMemoryEpisodeIds(memory, { since: 11, until: 19 })).toEqual([])
+		expect(await listMemoryEpisodeIds(memory, { since: 30, until: 10 })).toEqual([])
+		expect(await listMemoryEpisodeIds(memory, { since: 0 })).toEqual(['a', 'b', 'c', 'd'])
+		await memory.destroy()
+	})
+
+	it('orders descending by time then id and pages from the newest end with offset', async () => {
+		const memory = createMemory()
+		await memory.restore(createMemoryEpisodeWindowSnapshot())
+		expect(await listMemoryEpisodeIds(memory, { direction: 'ascending' })).toEqual([
+			'a',
+			'b',
+			'c',
+			'd',
+		])
+		expect(await listMemoryEpisodeIds(memory, { direction: 'descending' })).toEqual([
+			'd',
+			'c',
+			'b',
+			'a',
+		])
+		expect(
+			await listMemoryEpisodeIds(memory, { direction: 'descending', offset: 1, limit: 2 }),
+		).toEqual(['c', 'b'])
+		expect(
+			await listMemoryEpisodeIds(memory, {
+				direction: 'descending',
+				since: 20,
+				until: 30,
+				offset: 1,
+			}),
+		).toEqual(['c', 'b'])
+		await memory.destroy()
+	})
+
+	it('rejects a non-integer, negative, or unsafe since/until bound and an unknown direction with VALUE', async () => {
+		const memory = createMemory()
+		const codes: string[] = []
+		for (const query of [
+			{ since: -1 },
+			{ since: 1.5 },
+			{ since: Number.NaN },
+			{ until: -1 },
+			{ until: 1e20 },
+			{ until: Number.POSITIVE_INFINITY },
+			{ direction: 'sideways' },
+			{ since: '5' },
+		]) {
+			const error = await expectMemoryErrorCode(
+				() => Reflect.apply(memory.episodes.episodes, memory.episodes, [query]),
+				'VALUE',
+			)
+			codes.push(error.code)
+		}
+		expect(codes).toEqual(Array.from({ length: 8 }, () => 'VALUE'))
 		await memory.destroy()
 	})
 

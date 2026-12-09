@@ -19,6 +19,7 @@ import type {
 	MemoryRevisionInput,
 	MemorySnapshot,
 	MemorySupport,
+	MemoryWatermark,
 } from './types.js'
 import {
 	arrayOf,
@@ -499,6 +500,25 @@ export const isMemoryRecall: Guard<MemoryRecall> = whereOf(
 )
 
 /**
+ * Determines whether a value is an exact {@link MemoryWatermark} record.
+ *
+ * @param value - The value to test
+ * @returns True if `value` is a valid {@link MemoryWatermark}; false otherwise
+ *
+ * @example
+ * ```ts
+ * import { isMemoryWatermark } from '@orkestrel/memory'
+ *
+ * isMemoryWatermark({ category: 'recipe', name: 'auto', version: 3 }) // true
+ * ```
+ */
+export const isMemoryWatermark: Guard<MemoryWatermark> = recordOf({
+	category: (entry): entry is string => isNonEmptyString(entry) && entry.isWellFormed(),
+	name: (entry): entry is string => isNonEmptyString(entry) && entry.isWellFormed(),
+	version: (entry): entry is number => isSafeInteger(entry) && entry >= 1,
+})
+
+/**
  * Determines whether a value is an exact {@link MemorySnapshot} record satisfying uniqueness, AGM, and referential invariants.
  *
  * @param value - The value to test
@@ -508,7 +528,15 @@ export const isMemoryRecall: Guard<MemoryRecall> = whereOf(
  * ```ts
  * import { isMemorySnapshot } from '@orkestrel/memory'
  *
- * isMemorySnapshot({ artifacts: [], claims: [], edges: [], episodes: [], supports: [], grounds: [] }) // true
+ * isMemorySnapshot({
+ * 	artifacts: [],
+ * 	claims: [],
+ * 	edges: [],
+ * 	episodes: [],
+ * 	supports: [],
+ * 	grounds: [],
+ * 	watermarks: [],
+ * }) // true
  * ```
  */
 export const isMemorySnapshot: Guard<MemorySnapshot> = whereOf(
@@ -519,6 +547,7 @@ export const isMemorySnapshot: Guard<MemorySnapshot> = whereOf(
 		episodes: arrayOf(isMemoryEpisode),
 		supports: arrayOf(isMemorySupport),
 		grounds: arrayOf(isMemoryGround),
+		watermarks: arrayOf(isMemoryWatermark),
 	}),
 	(snapshot): snapshot is MemorySnapshot => {
 		const artifactIds = new Set(snapshot.artifacts.map((artifact) => artifact.id))
@@ -531,6 +560,16 @@ export const isMemorySnapshot: Guard<MemorySnapshot> = whereOf(
 		if (artifactTriples.size !== snapshot.artifacts.length) return false
 		if (!snapshot.artifacts.every((artifact) => artifact.parent !== artifact.id)) {
 			return false
+		}
+		const watermarkByPair = new Map<string, number>()
+		for (const watermark of snapshot.watermarks) {
+			const pair = JSON.stringify([watermark.category, watermark.name])
+			if (watermarkByPair.has(pair)) return false
+			watermarkByPair.set(pair, watermark.version)
+		}
+		for (const artifact of snapshot.artifacts) {
+			const issued = watermarkByPair.get(JSON.stringify([artifact.category, artifact.name]))
+			if (issued === undefined || issued < artifact.version) return false
 		}
 
 		const claimIds = new Set(snapshot.claims.map((claim) => claim.id))

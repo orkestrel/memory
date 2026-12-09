@@ -218,9 +218,9 @@ export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
 		const opOptions = this.#store.options(options)
 		return this.#store.transact(async (tx, defer) => {
 			const table = tx.table('artifacts')
-			const targetId =
+			const target =
 				key.version !== undefined
-					? JSON.stringify([key.category, key.name, key.version])
+					? await table.get(JSON.stringify([key.category, key.name, key.version]))
 					: (
 							await table.records(
 								{
@@ -238,8 +238,50 @@ export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
 								},
 								opOptions,
 							)
-						)[0]?.id
-			if (targetId === undefined) return false
+						)[0]
+			if (target === undefined) return false
+			const targetId = target.id
+			const watermarks = tx.table('watermarks')
+			const watermarkId = JSON.stringify([target.category, target.name])
+			const watermark = await watermarks.get(watermarkId)
+			const highest =
+				watermark === undefined && key.version !== undefined
+					? ((
+							await table.records(
+								{
+									conditions: [
+										{
+											column: 'category',
+											operator: 'equals',
+											values: [target.category],
+											connector: 'and',
+										},
+										{
+											column: 'name',
+											operator: 'equals',
+											values: [target.name],
+											connector: 'and',
+										},
+									],
+									order: [{ column: 'version', direction: 'descending' }],
+									limit: 1,
+								},
+								opOptions,
+							)
+						)[0]?.version ?? target.version)
+					: target.version
+			const floor = Math.max(target.version, highest)
+			if (watermark === undefined || watermark.version < floor) {
+				await watermarks.set(
+					{
+						id: watermarkId,
+						category: target.category,
+						name: target.name,
+						version: floor,
+					},
+					opOptions,
+				)
+			}
 			const removed = await table.remove(targetId, opOptions)
 			if (removed) {
 				defer(() => {

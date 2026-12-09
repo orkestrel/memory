@@ -1,13 +1,14 @@
 // Server-only test helpers — SQLite, JSON, Chromium IndexedDB proofs, and matrix paths.
 
+import type { MemoryInterface, MemorySnapshot, MemoryWatermark } from '@src/core'
 import type { DistributionStage } from './setupDistribution.js'
 import { createBrowser } from '@orkestrel/browser/server'
 import { isRecord, parseJSON } from '@orkestrel/contract'
-import { StorageRecorder } from '@orkestrel/database'
+import { createDatabase, isDatabaseError, StorageRecorder } from '@orkestrel/database'
 import { createJSONDriver, createSQLiteDriver } from '@orkestrel/database/server'
 import { resolveRoot } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
-import { createMemory } from '@src/core'
+import { createMemory, isMemorySnapshot, MEMORY_INDEXES, MEMORY_TABLES } from '@src/core'
 import { cpSync, existsSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
@@ -61,6 +62,201 @@ export async function runMemoryJSONParity(): Promise<boolean> {
 			() => createJSONDriver(path),
 			() => createJSONDriver(path),
 		)
+	} finally {
+		scratch.destroy()
+	}
+}
+
+/** Declares the v0.0.2 six-table memory schema, which has no `watermarks` table. */
+export const MEMORY_LEGACY_TABLES = Object.freeze({
+	artifacts: MEMORY_TABLES.artifacts,
+	claims: MEMORY_TABLES.claims,
+	edges: MEMORY_TABLES.edges,
+	episodes: MEMORY_TABLES.episodes,
+	supports: MEMORY_TABLES.supports,
+	grounds: MEMORY_TABLES.grounds,
+})
+
+/** Lists the three recipe artifact rows a v0.0.2 store holds before any watermark exists. */
+export const MEMORY_LEGACY_ARTIFACTS = Object.freeze(
+	[1, 2, 3].map((version) => ({
+		id: JSON.stringify(['recipe', 'auto', version]),
+		category: 'recipe',
+		name: 'auto',
+		version,
+		hash: `legacy-${version}`,
+		payload: { version },
+		time: version,
+	})),
+)
+
+/** Opens a SQLite file under the v0.0.2 six-table schema, seeds three artifacts, and closes it. */
+async function writeMemoryLegacySQLite(path: string): Promise<void> {
+	const legacy = createDatabase({
+		driver: createSQLiteDriver({ path }),
+		tables: MEMORY_LEGACY_TABLES,
+		indexes: MEMORY_INDEXES,
+	})
+	await legacy.table('artifacts').add([...MEMORY_LEGACY_ARTIFACTS])
+	await legacy.close()
+}
+
+/** Opens a JSON file under the v0.0.2 six-table schema, seeds three artifacts, and closes it. */
+async function writeMemoryLegacyJSON(path: string): Promise<void> {
+	const legacy = createDatabase({
+		driver: createJSONDriver(path),
+		tables: MEMORY_LEGACY_TABLES,
+		indexes: MEMORY_INDEXES,
+	})
+	await legacy.table('artifacts').add([...MEMORY_LEGACY_ARTIFACTS])
+	await legacy.close()
+}
+
+/**
+ * Reports whether `snapshot` passes `isMemorySnapshot`, which watermarks it carries, and whether both
+ * `createMemory({ snapshot })` hydration and `restore(snapshot)` accept it and reproduce its watermarks.
+ */
+async function checkMemorySnapshot(snapshot: MemorySnapshot): Promise<{
+	readonly valid: boolean
+	readonly watermarks: readonly MemoryWatermark[]
+	readonly restored: boolean
+}> {
+	const hydrated = createMemory({ snapshot })
+	const target = createMemory()
+	try {
+		await target.restore(snapshot)
+		const expected = JSON.stringify(snapshot.watermarks)
+		const hydratedWatermarks = JSON.stringify((await hydrated.snapshot()).watermarks)
+		const restoredWatermarks = JSON.stringify((await target.snapshot()).watermarks)
+		return {
+			valid: isMemorySnapshot(snapshot),
+			watermarks: snapshot.watermarks,
+			restored: hydratedWatermarks === expected && restoredWatermarks === expected,
+		}
+	} finally {
+		await hydrated.destroy()
+		await target.destroy()
+	}
+}
+
+/**
+ * Opens a real v0.0.2 six-table `SQLiteDriver` file under the seven-table schema and proves, through
+ * `isMemorySnapshot`, hydration, and `restore`, that its snapshot stays valid before any write
+ * (`before`), after a non-latest `remove` (`mid`), after a dedup re-add of the latest version
+ * (`dedup`), and after removing the latest version and adding a new payload (`after`).
+ */
+export async function runMemorySQLiteUpgradeCheck(): Promise<{
+	readonly opened: readonly number[]
+	readonly before: Awaited<ReturnType<typeof checkMemorySnapshot>>
+	readonly mid: Awaited<ReturnType<typeof checkMemorySnapshot>>
+	readonly dedup: { readonly version: number; readonly valid: boolean }
+	readonly removed: boolean
+	readonly reissued: number
+	readonly after: Awaited<ReturnType<typeof checkMemorySnapshot>>
+}> {
+	const scratch = createScratch({ prefix: 'memory-sqlite-upgrade-' })
+	try {
+		const path = join(scratch.path, 'memory.sqlite')
+		await writeMemoryLegacySQLite(path)
+		const memory = createMemory({ driver: createSQLiteDriver({ path }) })
+		try {
+			const opened = (await memory.artifacts.artifacts()).map((entry) => entry.version)
+			const before = await checkMemorySnapshot(await memory.snapshot())
+			await memory.artifacts.remove({ category: 'recipe', name: 'auto', version: 1 })
+			const mid = await checkMemorySnapshot(await memory.snapshot())
+			const same = await memory.artifacts.add({
+				category: 'recipe',
+				name: 'auto',
+				hash: 'legacy-3',
+				payload: { version: 3 },
+			})
+			const dedup = { version: same.version, valid: isMemorySnapshot(await memory.snapshot()) }
+			const removed = await memory.artifacts.remove({
+				category: 'recipe',
+				name: 'auto',
+				version: 3,
+			})
+			const reissued = await memory.artifacts.add({
+				category: 'recipe',
+				name: 'auto',
+				hash: 'fresh-4',
+				payload: { version: 4 },
+			})
+			const after = await checkMemorySnapshot(await memory.snapshot())
+			return { opened, before, mid, dedup, removed, reissued: reissued.version, after }
+		} finally {
+			await memory.destroy()
+		}
+	} finally {
+		scratch.destroy()
+	}
+}
+
+/** Adds `recipe/auto` with a distinct hash and payload for `step`, and returns the version issued. */
+async function addMemoryRecipeStep(memory: MemoryInterface, step: number): Promise<number> {
+	const artifact = await memory.artifacts.add({
+		category: 'recipe',
+		name: 'auto',
+		hash: `h${step}`,
+		payload: { step },
+	})
+	return artifact.version
+}
+
+/** Adds, removes, and re-adds `recipe/auto`, destroys `memory`, and returns the two issued versions. */
+async function writeMemoryRoundTripVersions(memory: MemoryInterface): Promise<readonly number[]> {
+	try {
+		const first = await addMemoryRecipeStep(memory, 1)
+		await memory.artifacts.remove({ category: 'recipe', name: 'auto' })
+		const second = await addMemoryRecipeStep(memory, 2)
+		return [first, second]
+	} finally {
+		await memory.destroy()
+	}
+}
+
+/**
+ * Drives `add`, `remove`, `add`, close, reopen, `remove`, `add` on a real seven-table `JSONDriver`
+ * file and reports every issued version.
+ */
+export async function runMemoryJSONRoundTripCheck(): Promise<{
+	readonly issued: readonly number[]
+	readonly watermarks: readonly number[]
+}> {
+	const scratch = createScratch({ prefix: 'memory-json-roundtrip-' })
+	try {
+		const path = join(scratch.path, 'memory.json')
+		const writer = createMemory({ driver: createJSONDriver(path) })
+		const written = await writeMemoryRoundTripVersions(writer)
+		const reader = createMemory({ driver: createJSONDriver(path) })
+		try {
+			await reader.artifacts.remove({ category: 'recipe', name: 'auto' })
+			const third = await addMemoryRecipeStep(reader, 3)
+			const watermarks = (await reader.snapshot()).watermarks.map((entry) => entry.version)
+			return { issued: [...written, third], watermarks }
+		} finally {
+			await reader.destroy()
+		}
+	} finally {
+		scratch.destroy()
+	}
+}
+
+/** Opens a real v0.0.2 six-table `JSONDriver` file under the seven-table schema and returns the `DatabaseError` code it fails closed with. */
+export async function runMemoryJSONLegacyCheck(): Promise<string | undefined> {
+	const scratch = createScratch({ prefix: 'memory-json-legacy-' })
+	try {
+		const path = join(scratch.path, 'memory.json')
+		await writeMemoryLegacyJSON(path)
+		const memory = createMemory({ driver: createJSONDriver(path) })
+		try {
+			await memory.artifacts.artifacts()
+			return undefined
+		} catch (error) {
+			return isDatabaseError(error) ? error.code : undefined
+		} finally {
+			await memory.destroy()
+		}
 	} finally {
 		scratch.destroy()
 	}

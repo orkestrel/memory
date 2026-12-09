@@ -9,7 +9,7 @@ import {
 } from '@orkestrel/contract'
 import { MEMORY_CLAIM_STATUSES, MEMORY_EDGE_STATUSES } from './constants.js'
 
-/** Defines the six-table relational schema passed to `@orkestrel/database` when opening memory storage. */
+/** Defines the seven-table relational schema passed to `@orkestrel/database` when opening memory storage. */
 export const MEMORY_TABLES = Object.freeze({
 	artifacts: Object.freeze({
 		id: stringShape({ min: 1 }),
@@ -58,6 +58,12 @@ export const MEMORY_TABLES = Object.freeze({
 		id: stringShape({ min: 1 }),
 		edge: stringShape({ min: 1 }),
 		episode: stringShape({ min: 1 }),
+	}),
+	watermarks: Object.freeze({
+		id: stringShape({ min: 1 }),
+		category: stringShape({ min: 1 }),
+		name: stringShape({ min: 1 }),
+		version: integerShape({ min: 1 }),
 	}),
 }) satisfies TableMap
 

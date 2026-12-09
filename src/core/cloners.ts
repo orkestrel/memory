@@ -249,7 +249,15 @@ export function hydrateMemoryEpisode(row: RowOf<typeof MEMORY_TABLES.episodes>):
  * ```ts
  * import { cloneMemorySnapshot } from '@orkestrel/memory'
  *
- * cloneMemorySnapshot({ artifacts: [], claims: [], edges: [], episodes: [], supports: [], grounds: [] })
+ * cloneMemorySnapshot({
+ * 	artifacts: [],
+ * 	claims: [],
+ * 	edges: [],
+ * 	episodes: [],
+ * 	supports: [],
+ * 	grounds: [],
+ * 	watermarks: [],
+ * })
  * ```
  */
 export function cloneMemorySnapshot(snapshot: MemorySnapshot): MemorySnapshot {
@@ -299,6 +307,11 @@ export function cloneMemorySnapshot(snapshot: MemorySnapshot): MemorySnapshot {
 			edge: entry.edge,
 			episode: entry.episode,
 		})),
+		watermarks: snapshot.watermarks.map((entry) => ({
+			category: entry.category,
+			name: entry.name,
+			version: entry.version,
+		})),
 	}
 }
 
@@ -314,7 +327,15 @@ export function cloneMemorySnapshot(snapshot: MemorySnapshot): MemorySnapshot {
  * ```ts
  * import { captureMemorySnapshot } from '@orkestrel/memory'
  *
- * captureMemorySnapshot({ artifacts: [], claims: [], edges: [], episodes: [], supports: [], grounds: [] })
+ * captureMemorySnapshot({
+ * 	artifacts: [],
+ * 	claims: [],
+ * 	edges: [],
+ * 	episodes: [],
+ * 	supports: [],
+ * 	grounds: [],
+ * 	watermarks: [],
+ * })
  * ```
  */
 export function captureMemorySnapshot(input: unknown): MemorySnapshot | undefined {

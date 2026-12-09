@@ -18,6 +18,7 @@ import type {
 	MemoryRecallQuery,
 	MemorySnapshot,
 	MemoryStoreInterface,
+	MemoryWatermark,
 } from './types.js'
 import {
 	arrayOf,
@@ -396,6 +397,34 @@ export class Memory implements MemoryInterface {
 				},
 				opOptions,
 			)
+			const watermarks = await db.table('watermarks').records(
+				{
+					order: [
+						{ column: 'category', direction: 'ascending' },
+						{ column: 'name', direction: 'ascending' },
+					],
+				},
+				opOptions,
+			)
+			const effective = new Map<string, MemoryWatermark>()
+			for (const entry of watermarks) {
+				effective.set(JSON.stringify([entry.category, entry.name]), {
+					category: entry.category,
+					name: entry.name,
+					version: entry.version,
+				})
+			}
+			for (const entry of artifacts) {
+				const key = JSON.stringify([entry.category, entry.name])
+				const held = effective.get(key)
+				if (held === undefined || held.version < entry.version) {
+					effective.set(key, {
+						category: entry.category,
+						name: entry.name,
+						version: entry.version,
+					})
+				}
+			}
 			return {
 				artifacts: artifacts.map((entry) => hydrateMemoryArtifact(entry)),
 				claims: claims.map((entry) => hydrateMemoryClaim(entry)),
@@ -403,6 +432,11 @@ export class Memory implements MemoryInterface {
 				episodes: episodes.map((entry) => hydrateMemoryEpisode(entry)),
 				supports: supports.map((entry) => ({ claim: entry.claim, episode: entry.episode })),
 				grounds: grounds.map((entry) => ({ edge: entry.edge, episode: entry.episode })),
+				watermarks: [...effective.values()].sort(
+					(left, right) =>
+						comparePrimitives(left.category, right.category) ||
+						comparePrimitives(left.name, right.name),
+				),
 			}
 		}, opOptions)
 	}

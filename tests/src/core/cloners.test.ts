@@ -202,6 +202,11 @@ describe('memory cloners', () => {
 			})),
 		})
 
+		expect(cloned.watermarks).toEqual(fixture.watermarks)
+		expect(cloned.watermarks[0]).not.toBe(fixture.watermarks[0])
+		expect(captureMemorySnapshot(fixture)?.watermarks).toEqual(fixture.watermarks)
+		expect(captureMemorySnapshot({ ...fixture, watermarks: undefined })).toBeUndefined()
+
 		const cycle: Record<string, unknown> = {}
 		cycle.self = cycle
 		expect(captureMemorySnapshot(cycle)).toBeUndefined()

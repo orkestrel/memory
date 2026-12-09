@@ -1,4 +1,4 @@
-import type { Condition, OperationOptions } from '@orkestrel/database'
+import type { Condition, OperationOptions, OrderDirection } from '@orkestrel/database'
 import type { EmitterInterface } from '@orkestrel/emitter'
 import type {
 	MemoryEpisode,
@@ -9,6 +9,7 @@ import type {
 	MemoryStoreInterface,
 } from '../types.js'
 import {
+	defaultOption,
 	isInstance,
 	isNonEmptyString,
 	isNonNegativeInteger,
@@ -62,36 +63,35 @@ export class MemoryEpisodeManager implements MemoryEpisodeManagerInterface {
 
 	async episodes(query?: MemoryEpisodeQuery): Promise<readonly MemoryEpisode[]> {
 		this.#store.alive()
-		const resolved =
-			query === undefined
-				? undefined
-				: resolveOptionFields(
-						query,
-						{
-							session: optionalOption(
-								(value): value is string => isNonEmptyString(value) && value.isWellFormed(),
-							),
-							category: optionalOption(
-								(value): value is string => isNonEmptyString(value) && value.isWellFormed(),
-							),
-							limit: optionalOption(
-								(value): value is number =>
-									isNonNegativeInteger(value) && value >= 1 && value <= MAXIMUM_MEMORY_LIMIT,
-							),
-							offset: optionalOption(
-								(value): value is number => isSafeInteger(value) && value >= 0,
-							),
-							signal: optionalOption((value): value is AbortSignal =>
-								isInstance(value, AbortSignal),
-							),
-						},
-						{ door: 'Memory.episodes.episodes', refuse: (fault) => this.#store.refuse(fault) },
-					)
-		const opOptions = resolved?.signal === undefined ? undefined : { signal: resolved.signal }
-		const limit = this.#store.bound(resolved?.limit)
-		const offset = this.#store.offset(resolved?.offset)
+		const resolved = resolveOptionFields(
+			query === undefined ? {} : query,
+			{
+				session: optionalOption(
+					(value): value is string => isNonEmptyString(value) && value.isWellFormed(),
+				),
+				category: optionalOption(
+					(value): value is string => isNonEmptyString(value) && value.isWellFormed(),
+				),
+				direction: defaultOption(
+					(value): value is OrderDirection => value === 'ascending' || value === 'descending',
+					'ascending',
+				),
+				since: optionalOption((value): value is number => isSafeInteger(value) && value >= 0),
+				until: optionalOption((value): value is number => isSafeInteger(value) && value >= 0),
+				limit: optionalOption(
+					(value): value is number =>
+						isNonNegativeInteger(value) && value >= 1 && value <= MAXIMUM_MEMORY_LIMIT,
+				),
+				offset: optionalOption((value): value is number => isSafeInteger(value) && value >= 0),
+				signal: optionalOption((value): value is AbortSignal => isInstance(value, AbortSignal)),
+			},
+			{ door: 'Memory.episodes.episodes', refuse: (fault) => this.#store.refuse(fault) },
+		)
+		const opOptions = resolved.signal === undefined ? undefined : { signal: resolved.signal }
+		const limit = this.#store.bound(resolved.limit)
+		const offset = this.#store.offset(resolved.offset)
 		const conditions: Condition[] = []
-		if (resolved?.session !== undefined) {
+		if (resolved.session !== undefined) {
 			conditions.push({
 				column: 'session',
 				operator: 'equals',
@@ -99,7 +99,7 @@ export class MemoryEpisodeManager implements MemoryEpisodeManagerInterface {
 				connector: 'and',
 			})
 		}
-		if (resolved?.category !== undefined) {
+		if (resolved.category !== undefined) {
 			conditions.push({
 				column: 'category',
 				operator: 'equals',
@@ -107,13 +107,30 @@ export class MemoryEpisodeManager implements MemoryEpisodeManagerInterface {
 				connector: 'and',
 			})
 		}
+		if (resolved.since !== undefined) {
+			conditions.push({
+				column: 'time',
+				operator: 'from',
+				values: [resolved.since],
+				connector: 'and',
+			})
+		}
+		if (resolved.until !== undefined) {
+			conditions.push({
+				column: 'time',
+				operator: 'to',
+				values: [resolved.until],
+				connector: 'and',
+			})
+		}
+		const direction = resolved.direction
 		return this.#store.execute(async (db) => {
 			const rows = await db.table('episodes').records(
 				{
 					...(conditions.length === 0 ? {} : { conditions }),
 					order: [
-						{ column: 'time', direction: 'ascending' },
-						{ column: 'id', direction: 'ascending' },
+						{ column: 'time', direction },
+						{ column: 'id', direction },
 					],
 					limit,
 					offset,

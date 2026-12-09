@@ -19,6 +19,7 @@ import {
 	isMemoryRevisionInput,
 	isMemorySnapshot,
 	isMemorySupport,
+	isMemoryWatermark,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { createMemoryDeepSnapshotFixture, createMemoryThrowingProxy } from '../../setup.js'
@@ -200,6 +201,7 @@ describe('memory validators', () => {
 				episodes: [],
 				supports: [],
 				grounds: [],
+				watermarks: [],
 			}),
 		).toBe(false)
 		expect(
@@ -220,6 +222,7 @@ describe('memory validators', () => {
 				episodes: [],
 				supports: [],
 				grounds: [],
+				watermarks: [{ category: 'recipe', name: 'cap', version: Number.MAX_SAFE_INTEGER }],
 			}),
 		).toBe(false)
 		expect(
@@ -277,6 +280,7 @@ describe('memory validators', () => {
 		expect(
 			isMemorySnapshot({
 				...base,
+				watermarks: [{ category: 'recipe', name: 'cyc', version: 2 }],
 				artifacts: [
 					{
 						id: '["recipe","cyc",1]',
@@ -304,6 +308,7 @@ describe('memory validators', () => {
 		expect(
 			isMemorySnapshot({
 				...base,
+				watermarks: [{ category: 'recipe', name: 'self', version: 1 }],
 				artifacts: [
 					{
 						id: '["recipe","self",1]',
@@ -321,6 +326,7 @@ describe('memory validators', () => {
 		expect(
 			isMemorySnapshot({
 				...base,
+				watermarks: [...base.watermarks, { category: 'recipe', name: 'cyc', version: 2 }],
 				artifacts: [
 					...base.artifacts,
 					{
@@ -366,6 +372,7 @@ describe('memory validators', () => {
 				episodes: [],
 				supports: [],
 				grounds: [],
+				watermarks: [],
 			}),
 		).toBe(false)
 		expect(
@@ -399,6 +406,7 @@ describe('memory validators', () => {
 				episodes: [],
 				supports: [],
 				grounds: [],
+				watermarks: [],
 			}),
 		).toBe(false)
 		expect(
@@ -412,5 +420,38 @@ describe('memory validators', () => {
 				time: 1e20,
 			}),
 		).toBe(false)
+	})
+
+	it('validates watermark records and every snapshot watermark rule', () => {
+		const base = createMemoryDeepSnapshotFixture()
+		const auto = { category: 'recipe', name: 'auto', version: 2 }
+		expect(isMemoryWatermark(auto)).toBe(true)
+		expect(isMemoryWatermark({ ...auto, version: 0 })).toBe(false)
+		expect(isMemoryWatermark({ ...auto, version: 1.5 })).toBe(false)
+		expect(isMemoryWatermark({ ...auto, version: Number.MAX_SAFE_INTEGER + 1 })).toBe(false)
+		expect(isMemoryWatermark({ ...auto, category: '' })).toBe(false)
+		expect(isMemoryWatermark({ ...auto, name: 'auto\uD800' })).toBe(false)
+		expect(isMemoryWatermark({ ...auto, id: '["recipe","auto"]' })).toBe(false)
+		expect(isMemoryWatermark({ category: 'recipe', name: 'auto' })).toBe(false)
+		expect(isMemoryWatermark(createMemoryThrowingProxy())).toBe(false)
+
+		expect(isMemorySnapshot(base)).toBe(true)
+		expect(isMemorySnapshot({ ...base, watermarks: undefined })).toBe(false)
+		expect(isMemorySnapshot({ ...base, watermarks: [] })).toBe(false)
+		expect(isMemorySnapshot({ ...base, watermarks: [auto, auto] })).toBe(false)
+		expect(isMemorySnapshot({ ...base, watermarks: [auto, { ...auto, version: 5 }] })).toBe(false)
+		expect(isMemorySnapshot({ ...base, watermarks: [{ ...auto, version: 1 }] })).toBe(false)
+		expect(isMemorySnapshot({ ...base, watermarks: [{ ...auto, version: 7 }] })).toBe(true)
+		expect(isMemorySnapshot({ ...base, watermarks: [{ ...auto, category: '' }] })).toBe(false)
+		expect(isMemorySnapshot({ ...base, watermarks: [{ ...auto, name: 'auto\uDFFF' }] })).toBe(false)
+		expect(isMemorySnapshot({ ...base, watermarks: [{ ...auto, version: 0 }] })).toBe(false)
+		expect(
+			isMemorySnapshot({
+				...base,
+				watermarks: [auto, { category: 'recipe', name: 'gone', version: 4 }],
+			}),
+		).toBe(true)
+		expect(isMemorySnapshot({ ...base, artifacts: [], watermarks: [auto] })).toBe(true)
+		expect(isMemorySnapshot({ ...base, artifacts: [], watermarks: [] })).toBe(true)
 	})
 })

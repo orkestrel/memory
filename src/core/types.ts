@@ -4,6 +4,7 @@ import type {
 	DatabaseStorageInterface,
 	DriverInterface,
 	OperationOptions,
+	OrderDirection,
 } from '@orkestrel/database'
 import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
 import type {
@@ -168,10 +169,33 @@ export interface MemoryEpisodeInput {
 	readonly payload: JSONValue
 }
 
-/** Configures episode listing, session/category filters, pagination, and abort. */
+/** Configures episode listing, session/category filters, time window, ordering, pagination, and abort. */
 export interface MemoryEpisodeQuery extends OperationOptions {
 	readonly session?: string
 	readonly category?: string
+	/**
+	 * Orders results by `time` then `id`; defaults to `'ascending'`.
+	 *
+	 * @remarks
+	 * `'descending'` reverses both keys, so the newest episode is first and `offset` and `limit`
+	 * page from the newest end.
+	 */
+	readonly direction?: OrderDirection
+	/**
+	 * Keeps episodes whose `time` is greater than or equal to this non-negative safe integer.
+	 *
+	 * @remarks
+	 * A value that is not a non-negative safe integer throws a `VALUE` error.
+	 */
+	readonly since?: number
+	/**
+	 * Keeps episodes whose `time` is less than or equal to this non-negative safe integer.
+	 *
+	 * @remarks
+	 * A value that is not a non-negative safe integer throws a `VALUE` error. A window where
+	 * `since` exceeds `until` is valid and yields no episodes.
+	 */
+	readonly until?: number
 	readonly limit?: number
 	readonly offset?: number
 }
@@ -235,7 +259,31 @@ export interface MemoryRecall {
 	readonly truncated: boolean
 }
 
-/** Represents a complete portable JSON snapshot of all six relational memory tables. */
+/**
+ * Records the highest artifact version ever issued for one `(category, name)` pair.
+ *
+ * @remarks
+ * A watermark holds no payload, so removing an artifact never retains its content. The next
+ * version issued for the pair is one above the greater of its watermark and its highest live
+ * version. Removing version `k` guarantees the pair's watermark is at least `k`, so a removed
+ * version number is never reused, even for a database created by v0.0.2 that held no watermark
+ * rows. The stored row id is
+ * `JSON.stringify([category, name])`, derived from these fields and omitted here.
+ */
+export interface MemoryWatermark {
+	readonly category: string
+	readonly name: string
+	readonly version: number
+}
+
+/**
+ * Represents a complete portable JSON snapshot of all seven relational memory tables.
+ *
+ * @remarks
+ * `watermarks` is required. Every `(category, name)` pair that carries artifacts needs a watermark
+ * entry whose `version` is at least its highest live artifact version. A pair whose artifacts were
+ * all removed retains its watermark entry, so a removed version number is never reissued.
+ */
 export interface MemorySnapshot {
 	readonly artifacts: readonly MemoryArtifact[]
 	readonly claims: readonly MemoryClaim[]
@@ -243,6 +291,7 @@ export interface MemorySnapshot {
 	readonly episodes: readonly MemoryEpisode[]
 	readonly supports: readonly MemorySupport[]
 	readonly grounds: readonly MemoryGround[]
+	readonly watermarks: readonly MemoryWatermark[]
 }
 
 /** Declares the push observation events emitted by {@link MemoryArtifactManagerInterface}. */
@@ -334,6 +383,10 @@ export interface MemoryArtifactManagerInterface {
 	/**
 	 * Appends the next versioned artifact for `(category, name)` inside a serialized transaction.
 	 *
+	 * @remarks
+	 * The next version is one above the greater of the pair's watermark and its highest live
+	 * version, so a version removed earlier is never issued again.
+	 *
 	 * @param input - Artifact metadata, hash, optional parent id, and JSON payload
 	 * @param options - Optional abort signal
 	 * @returns The persisted artifact record
@@ -341,6 +394,10 @@ export interface MemoryArtifactManagerInterface {
 	add(input: MemoryArtifactInput, options?: OperationOptions): Promise<MemoryArtifact>
 	/**
 	 * Removes the artifact selected by `key`, deleting the highest stored version when `version` is omitted.
+	 *
+	 * @remarks
+	 * The payload is deleted. Removing version `k` guarantees the pair's watermark is at least `k`,
+	 * so the removed version number is not reused, even for a database created by v0.0.2.
 	 *
 	 * @param key - Target artifact key
 	 * @param options - Optional abort signal
@@ -457,10 +514,10 @@ export interface MemoryEpisodeManagerInterface {
 	 */
 	episode(id: string, options?: OperationOptions): Promise<MemoryEpisode | undefined>
 	/**
-	 * Lists episodes matching optional session, category, limit, and offset filters.
+	 * Lists episodes matching optional session, category, time window, direction, limit, and offset.
 	 *
-	 * @param query - Optional filters and bounds
-	 * @returns Matching episodes
+	 * @param query - Optional filters, ordering, and bounds
+	 * @returns Matching episodes ordered by time then id, ascending unless `direction` says otherwise
 	 */
 	episodes(query?: MemoryEpisodeQuery): Promise<readonly MemoryEpisode[]>
 	/**
@@ -517,7 +574,7 @@ export interface MemoryInterface {
 	 */
 	commit(input: MemoryCommitInput, options?: OperationOptions): Promise<MemoryCommitResult>
 	/**
-	 * Captures a complete, deep-cloned portable snapshot of all six relational memory tables.
+	 * Captures a complete, deep-cloned portable snapshot of all seven relational memory tables, watermarks included.
 	 *
 	 * @param options - Optional abort signal
 	 * @returns A fresh {@link MemorySnapshot}
@@ -618,9 +675,9 @@ export interface MemoryStoreInterface {
 		options: OperationOptions | undefined,
 		defer: (action: () => void) => void,
 	): Promise<MemoryEdge>
-	/** Atomically clears and replaces all six memory tables from a validated snapshot. */
+	/** Atomically clears and replaces all seven memory tables from a validated snapshot. */
 	seed(snapshot: MemorySnapshot, options?: OperationOptions): Promise<void>
-	/** Atomically clears every row across all six memory tables. */
+	/** Atomically clears every row across all seven memory tables, watermarks included. */
 	empty(options?: OperationOptions): Promise<void>
 	/** Drains queued transactions, closes the database, destroys emitters, and runs teardown. */
 	destroy(teardown: () => void): Promise<void>

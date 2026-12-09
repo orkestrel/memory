@@ -14,6 +14,7 @@ import type { MatrixCase, StateScenario } from '@orkestrel/test'
 import type {
 	MemoryClaim,
 	MemoryEdge,
+	MemoryEpisodeQuery,
 	MemoryError,
 	MemoryErrorCode,
 	MemoryInterface,
@@ -63,6 +64,7 @@ export const MEMORY_PUBLIC_EXPORTS = Object.freeze([
 	'isMemoryEpisodeInput',
 	'isMemorySupport',
 	'isMemoryGround',
+	'isMemoryWatermark',
 	'isMemoryCommitInput',
 	'isMemoryCommitResult',
 	'isMemoryRecall',
@@ -244,7 +246,7 @@ export function createMemoryThrowingProxy(): unknown {
 	)
 }
 
-/** Builds a rich valid 6-table `MemorySnapshot` covering held, superseded, retracted, parented, and linked records. */
+/** Builds a rich valid 7-table `MemorySnapshot` covering held, superseded, retracted, parented, and linked records. */
 export function createMemoryDeepSnapshotFixture(): MemorySnapshot {
 	return {
 		artifacts: [
@@ -332,7 +334,34 @@ export function createMemoryDeepSnapshotFixture(): MemorySnapshot {
 		],
 		supports: [{ claim: 'claim-2', episode: 'ep-1' }],
 		grounds: [{ edge: '["alice","knows","bob"]', episode: 'ep-1' }],
+		watermarks: [{ category: 'recipe', name: 'auto', version: 2 }],
 	}
+}
+
+/** Builds a snapshot holding four episodes at times 10, 20, 20, and 30 for time-window and ordering proofs. */
+export function createMemoryEpisodeWindowSnapshot(): MemorySnapshot {
+	return {
+		artifacts: [],
+		claims: [],
+		edges: [],
+		episodes: [
+			{ id: 'a', session: 's1', category: 'turn', payload: {}, time: 10 },
+			{ id: 'b', session: 's1', category: 'turn', payload: {}, time: 20 },
+			{ id: 'c', session: 's1', category: 'turn', payload: {}, time: 20 },
+			{ id: 'd', session: 's1', category: 'turn', payload: {}, time: 30 },
+		],
+		supports: [],
+		grounds: [],
+		watermarks: [],
+	}
+}
+
+/** Lists the ids `memory.episodes.episodes` returns for `query`, in returned order. */
+export async function listMemoryEpisodeIds(
+	memory: MemoryInterface,
+	query?: MemoryEpisodeQuery,
+): Promise<readonly string[]> {
+	return (await memory.episodes.episodes(query)).map((entry) => entry.id)
 }
 
 /** Verifies iteratively that an object and every reachable nested object or array is frozen. */
@@ -394,6 +423,7 @@ export async function seedMemoryBenchmarkFixture(
 		episodes: [],
 		supports: [],
 		grounds: [],
+		watermarks: [],
 	})
 	return subjects
 }
@@ -912,6 +942,7 @@ export async function runMemoryLongLineageCheck(): Promise<boolean> {
 			episodes: [],
 			supports: [],
 			grounds: [],
+			watermarks: [{ category: 'doc', name: 'deep', version: 258 }],
 		},
 	})
 	await expectMemoryErrorCode(

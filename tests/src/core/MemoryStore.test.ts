@@ -212,6 +212,7 @@ describe('memory store coordinator', () => {
 						time: Number.MAX_SAFE_INTEGER,
 					},
 				],
+				watermarks: [{ category: 'recipe', name: 'max', version: 1 }],
 			},
 		})
 		await expectMemoryErrorCode(

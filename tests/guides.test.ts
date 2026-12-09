@@ -364,7 +364,15 @@ await new GuideCommand({
 			expect(await edges.edges()).toHaveLength(1)
 			expect(await episodes.episodes()).toHaveLength(1)
 			await store.seed(
-				{ artifacts: [], claims: [], edges: [], episodes: [], supports: [], grounds: [] },
+				{
+					artifacts: [],
+					claims: [],
+					edges: [],
+					episodes: [],
+					supports: [],
+					grounds: [],
+					watermarks: [],
+				},
 				opOptions,
 			)
 			await store.empty(opOptions)

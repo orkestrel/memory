@@ -12,9 +12,12 @@ import {
 } from '../../setup.js'
 import {
 	runMemoryIndexedDBProof,
+	runMemoryJSONLegacyCheck,
 	runMemoryJSONParity,
+	runMemoryJSONRoundTripCheck,
 	runMemorySQLiteParity,
 	runMemorySQLiteRecorderCheck,
+	runMemorySQLiteUpgradeCheck,
 } from '../../setupServer.js'
 
 describe('memory cross-driver integration', () => {
@@ -28,6 +31,45 @@ describe('memory cross-driver integration', () => {
 
 	it('proves lifecycle and durable reopen parity on JSONDriver', async () => {
 		expect(await runMemoryJSONParity()).toBe(true)
+	})
+
+	it('keeps a valid, restorable snapshot on an opened v0.0.2 six-table SQLiteDriver file before any write', async () => {
+		const check = await runMemorySQLiteUpgradeCheck()
+		expect(check.opened).toEqual([1, 2, 3])
+		expect(check.before).toEqual({
+			valid: true,
+			watermarks: [{ category: 'recipe', name: 'auto', version: 3 }],
+			restored: true,
+		})
+	})
+
+	it('keeps a valid, restorable snapshot after a non-latest remove on a v0.0.2 SQLiteDriver file', async () => {
+		const check = await runMemorySQLiteUpgradeCheck()
+		expect(check.mid).toEqual({
+			valid: true,
+			watermarks: [{ category: 'recipe', name: 'auto', version: 3 }],
+			restored: true,
+		})
+	})
+
+	it('dedups a re-add of the latest v0.0.2 version, removes it, and never reissues a removed version', async () => {
+		const check = await runMemorySQLiteUpgradeCheck()
+		expect(check.dedup).toEqual({ version: 3, valid: true })
+		expect(check.removed).toBe(true)
+		expect(check.reissued).toBe(4)
+		expect(check.after).toEqual({
+			valid: true,
+			watermarks: [{ category: 'recipe', name: 'auto', version: 4 }],
+			restored: true,
+		})
+	})
+
+	it('never reuses a removed version across add, remove, add, reopen, remove, and add on a seven-table JSONDriver', async () => {
+		expect(await runMemoryJSONRoundTripCheck()).toEqual({ issued: [1, 2, 3], watermarks: [3] })
+	})
+
+	it('fails closed with DRIVER when a v0.0.2 six-table JSONDriver file is opened under seven tables', async () => {
+		expect(await runMemoryJSONLegacyCheck()).toBe('DRIVER')
 	})
 
 	it(
