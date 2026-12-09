@@ -1,28 +1,23 @@
-import type { Condition, OperationOptions, RowOf } from '@orkestrel/database'
+import type { Condition, OperationOptions } from '@orkestrel/database'
 import type { EmitterInterface } from '@orkestrel/emitter'
-import type { MemoryStore } from '../MemoryStore.js'
-import type { MEMORY_TABLES } from '../schemas.js'
 import type {
 	MemoryArtifact,
 	MemoryArtifactInput,
 	MemoryArtifactKey,
 	MemoryArtifactManagerEventMap,
 	MemoryArtifactManagerInterface,
-	MemoryArtifactManagerOptions,
 	MemoryArtifactQuery,
+	MemoryStoreInterface,
 } from '../types.js'
 import {
-	canonicalStringify,
-	cloneJSONValue,
 	isInstance,
 	isNonEmptyString,
 	isNonNegativeInteger,
 	isSafeInteger,
 	optionalOption,
-	pickDefined,
 	resolveOptionFields,
 } from '@orkestrel/contract'
-import { Emitter } from '@orkestrel/emitter'
+import { cloneMemoryArtifactInput, hydrateMemoryArtifact } from '../cloners.js'
 import { MAXIMUM_MEMORY_LIMIT, MEMORY_LINEAGE_LIMIT } from '../constants.js'
 import { MemoryError } from '../errors.js'
 import { isMemoryArtifactInput, isMemoryArtifactKey } from '../validators.js'
@@ -30,22 +25,25 @@ import { isMemoryArtifactInput, isMemoryArtifactKey } from '../validators.js'
 /**
  * Manages versioned artifacts, ancestor lineage traversal, and lifecycle events inside {@link Memory}.
  *
- * @remarks
- * Kept internal to `Memory` so callers only access artifacts through a shared serialized transaction queue.
+ * @example
+ * ```ts
+ * import { MemoryArtifactManager, MemoryStore } from '@orkestrel/memory'
+ *
+ * const store = new MemoryStore()
+ * const artifacts = new MemoryArtifactManager(store)
+ * await artifacts.artifacts()
+ * await store.destroy(() => undefined)
+ * ```
  */
 export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
-	readonly #store: MemoryStore
-	readonly #emitter: Emitter<MemoryArtifactManagerEventMap>
+	readonly #store: MemoryStoreInterface
 
-	constructor(store: MemoryStore, options?: MemoryArtifactManagerOptions) {
+	constructor(store: MemoryStoreInterface) {
 		this.#store = store
-		this.#emitter = new Emitter<MemoryArtifactManagerEventMap>(
-			pickDefined({ on: options?.on, error: options?.error }),
-		)
 	}
 
 	get emitter(): EmitterInterface<MemoryArtifactManagerEventMap> {
-		return this.#emitter
+		return this.#store.emitters.artifacts
 	}
 
 	async artifact(
@@ -61,7 +59,7 @@ export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
 			const table = db.table('artifacts')
 			if (key.version !== undefined) {
 				const row = await table.get(JSON.stringify([key.category, key.name, key.version]))
-				return row === undefined ? undefined : this.#hydrate(row)
+				return row === undefined ? undefined : hydrateMemoryArtifact(row)
 			}
 			const rows = await table.records(
 				{
@@ -75,7 +73,7 @@ export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
 				opOptions,
 			)
 			const latest = rows[0]
-			return latest === undefined ? undefined : this.#hydrate(latest)
+			return latest === undefined ? undefined : hydrateMemoryArtifact(latest)
 		}, opOptions)
 	}
 
@@ -108,7 +106,7 @@ export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
 					)
 		const opOptions = resolved?.signal === undefined ? undefined : { signal: resolved.signal }
 		const limit = this.#store.bound(resolved?.limit)
-		const offset = this.#store.skip(resolved?.offset)
+		const offset = this.#store.offset(resolved?.offset)
 		const conditions: Condition[] = []
 		if (resolved?.category !== undefined) {
 			conditions.push({
@@ -140,7 +138,7 @@ export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
 				},
 				opOptions,
 			)
-			return rows.map((row) => this.#hydrate(row))
+			return rows.map((row) => hydrateMemoryArtifact(row))
 		}, opOptions)
 	}
 
@@ -177,7 +175,7 @@ export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
 							)
 						)[0]
 			if (start === undefined) return []
-			const chain: MemoryArtifact[] = [this.#hydrate(start)]
+			const chain: MemoryArtifact[] = [hydrateMemoryArtifact(start)]
 			const visited = new Set<string>([start.id])
 			for (let hop = 0; hop <= MEMORY_LINEAGE_LIMIT; hop += 1) {
 				const current = chain.at(-1)
@@ -189,11 +187,11 @@ export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
 						context: { limit: MEMORY_LINEAGE_LIMIT, id: current.id },
 					})
 				}
-				this.#store.abort(opOptions?.signal)
+				this.#store.check(opOptions?.signal)
 				const ancestor = await table.get(current.parent)
 				if (ancestor === undefined) break
 				visited.add(ancestor.id)
-				chain.push(this.#hydrate(ancestor))
+				chain.push(hydrateMemoryArtifact(ancestor))
 			}
 			return chain
 		}, opOptions)
@@ -205,58 +203,11 @@ export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
 			throw new MemoryError('Invalid artifact input', { code: 'VALUE' })
 		}
 		const opOptions = this.#store.options(options)
-		return this.#store.transact(async (tx, defer) => {
-			const table = tx.table('artifacts')
-			if (input.parent !== undefined && !(await table.has(input.parent))) {
-				throw new MemoryError('Artifact parent does not exist', {
-					code: 'MISSING',
-					context: { parent: input.parent },
-				})
-			}
-			const rows = await table.records(
-				{
-					conditions: [
-						{ column: 'category', operator: 'equals', values: [input.category], connector: 'and' },
-						{ column: 'name', operator: 'equals', values: [input.name], connector: 'and' },
-					],
-					order: [{ column: 'version', direction: 'descending' }],
-					limit: 1,
-				},
-				opOptions,
-			)
-			const latest = rows[0]
-			if (
-				latest !== undefined &&
-				latest.hash === input.hash &&
-				latest.parent === input.parent &&
-				canonicalStringify(latest.payload) === canonicalStringify(input.payload)
-			) {
-				return this.#hydrate(latest)
-			}
-			if (latest !== undefined && latest.version >= Number.MAX_SAFE_INTEGER) {
-				throw new MemoryError('Artifact version exceeded maximum safe integer', {
-					code: 'LIMIT',
-					context: { category: input.category, name: input.name, version: latest.version },
-				})
-			}
-			const version = latest === undefined ? 1 : latest.version + 1
-			const id = JSON.stringify([input.category, input.name, version])
-			const row: RowOf<typeof MEMORY_TABLES.artifacts> = {
-				id,
-				category: input.category,
-				name: input.name,
-				version,
-				hash: input.hash,
-				...pickDefined({ parent: input.parent }),
-				payload: cloneJSONValue(input.payload),
-				time: this.#store.now(),
-			}
-			await table.add(row, opOptions)
-			defer(() => {
-				this.#emitter.emit('add', id)
-			})
-			return this.#hydrate(row)
-		}, opOptions)
+		const copy = cloneMemoryArtifactInput(input)
+		return this.#store.transact(
+			(tx, defer) => this.#store.artifact(tx, copy, opOptions, defer),
+			opOptions,
+		)
 	}
 
 	async remove(key: MemoryArtifactKey, options?: OperationOptions): Promise<boolean> {
@@ -292,23 +243,10 @@ export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
 			const removed = await table.remove(targetId, opOptions)
 			if (removed) {
 				defer(() => {
-					this.#emitter.emit('remove', targetId)
+					this.#store.emitters.artifacts.emit('remove', targetId)
 				})
 			}
 			return removed
 		}, opOptions)
-	}
-
-	#hydrate(row: RowOf<typeof MEMORY_TABLES.artifacts>): MemoryArtifact {
-		return {
-			id: row.id,
-			category: row.category,
-			name: row.name,
-			version: row.version,
-			hash: row.hash,
-			...pickDefined({ parent: row.parent }),
-			payload: cloneJSONValue(row.payload),
-			time: row.time,
-		}
 	}
 }

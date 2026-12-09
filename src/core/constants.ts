@@ -9,7 +9,12 @@ export const MEMORY_ERROR_CODES = Object.freeze([
 ] as const)
 
 /** Lists the closed lifecycle statuses for stored {@link MemoryClaim} records. */
-export const MEMORY_CLAIM_STATUSES = Object.freeze(['held', 'superseded', 'retracted'] as const)
+export const MEMORY_CLAIM_STATUSES = Object.freeze([
+	'held',
+	'contested',
+	'superseded',
+	'retracted',
+] as const)
 
 /** Lists the closed lifecycle statuses for stored {@link MemoryEdge} records. */
 export const MEMORY_EDGE_STATUSES = Object.freeze(['held', 'retracted'] as const)

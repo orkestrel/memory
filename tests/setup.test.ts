@@ -6,7 +6,6 @@ import {
 	createMemoryDeepSnapshotFixture,
 	createMemoryThrowingProxy,
 	expectMemoryErrorCode,
-	MEMORY_INTERNAL_CLASSES,
 	MEMORY_PUBLIC_EXPORTS,
 	runMemoryDriverParityScenario,
 } from './setup.js'
@@ -34,7 +33,6 @@ describe('base test setup helpers', () => {
 			'hostile getter trap',
 		)
 		expect(MEMORY_PUBLIC_EXPORTS.length).toBeGreaterThan(20)
-		expect(MEMORY_INTERNAL_CLASSES).toHaveLength(5)
 		expect(await runMemoryDriverParityScenario(() => createInMemoryDriver())).toBe(true)
 	})
 })

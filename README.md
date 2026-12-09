@@ -1,11 +1,11 @@
 # @orkestrel/memory
 
-> Relational episodic, claim, edge, and versioned artifact memory over pluggable `@orkestrel/database` drivers with AGM belief contraction, constant-query recall, and portable snapshots.
+> Relational episodic, claim, edge, and versioned artifact memory over pluggable `@orkestrel/database` drivers with conflict-aware AGM belief tracking, indexed per-subject recall, and portable snapshots.
 
-Persist session episodes, propositional claims with AGM supersession and retraction lineage,
-directed subject edges, and versioned artifacts over `InMemoryDriver`, `JSONDriver`,
-`SQLiteDriver`, or `IndexedDBDriver` — host-independent and transaction-serialized. Part of
-the `@orkestrel` line.
+Persist session episodes, propositional claims with non-destructive conflict preservation, explicit
+grounded supersession, and retraction lineage, directed subject edges, and versioned artifacts
+over `InMemoryDriver`, `JSONDriver`, `SQLiteDriver`, or `IndexedDBDriver` — host-independent
+and transaction-serialized. Part of the `@orkestrel` line.
 
 ## Install
 

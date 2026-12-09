@@ -4,22 +4,34 @@ import type {
 	DatabaseStorageInterface,
 	DriverInterface,
 	OperationOptions,
+	RowOf,
 } from '@orkestrel/database'
 import type { EmitterErrorHandler, EmitterHooks } from '@orkestrel/emitter'
 import type {
+	MemoryArtifact,
+	MemoryArtifactInput,
 	MemoryArtifactManagerEventMap,
-	MemoryArtifactManagerOptions,
+	MemoryClaim,
+	MemoryClaimInput,
 	MemoryClaimManagerEventMap,
-	MemoryClaimManagerOptions,
+	MemoryClaimStatus,
+	MemoryEdge,
+	MemoryEdgeInput,
 	MemoryEdgeManagerEventMap,
-	MemoryEdgeManagerOptions,
+	MemoryEdgeStatus,
+	MemoryEpisode,
+	MemoryEpisodeInput,
 	MemoryEpisodeManagerEventMap,
-	MemoryEpisodeManagerOptions,
 	MemoryOptions,
+	MemoryRevisionInput,
 	MemorySnapshot,
+	MemoryStoreEmitterMap,
+	MemoryStoreInterface,
 } from './types.js'
 import {
+	canonicalStringify,
 	cloneJSONValue,
+	comparePrimitives,
 	defaultOption,
 	holds,
 	INTRINSICS,
@@ -35,35 +47,51 @@ import {
 	resolveOptionFields,
 } from '@orkestrel/contract'
 import { createDatabase, createInMemoryDriver, isDatabaseError } from '@orkestrel/database'
-import { computeLinkKey } from '@orkestrel/relation'
+import { Emitter } from '@orkestrel/emitter'
+import { computeLinkKey, createRelationManager } from '@orkestrel/relation'
+import {
+	captureMemorySnapshot,
+	hydrateMemoryArtifact,
+	hydrateMemoryClaim,
+	hydrateMemoryEdge,
+	hydrateMemoryEpisode,
+} from './cloners.js'
 import { DEFAULT_MEMORY_LIMIT, MAXIMUM_MEMORY_LIMIT } from './constants.js'
 import { MemoryError } from './errors.js'
-import { encodeMemoryField } from './helpers.js'
+import {
+	computeMemoryMaximumTimestamp,
+	encodeMemoryField,
+	refuseMemoryClaimOverlap,
+} from './helpers.js'
+import { MEMORY_RELATIONS } from './relations.js'
 import { MEMORY_INDEXES, MEMORY_TABLES } from './schemas.js'
-import { isMemorySnapshot } from './validators.js'
 
 /**
  * Coordinates the internal database, FIFO transaction serialization, post-commit
- * event flush deferral, option normalization, and lifecycle teardown for {@link Memory}.
+ * event flush deferral, option normalization, shared write primitives, and lifecycle teardown for {@link Memory}.
  *
- * @remarks
- * Kept internal to `Memory` and omitted from the public barrel so callers never bypass
- * serialized transaction admission or post-commit event ordering.
+ * @example
+ * ```ts
+ * import { MemoryStore } from '@orkestrel/memory'
+ *
+ * const store = new MemoryStore()
+ * await store.execute(async () => 'ready')
+ * await store.destroy(() => undefined)
+ * ```
  */
-export class MemoryStore {
+export class MemoryStore implements MemoryStoreInterface {
 	readonly #database: DatabaseInterface<typeof MEMORY_TABLES>
 	readonly #limit: number
-	readonly #artifacts: MemoryArtifactManagerOptions | undefined
-	readonly #claims: MemoryClaimManagerOptions | undefined
-	readonly #edges: MemoryEdgeManagerOptions | undefined
-	readonly #episodes: MemoryEpisodeManagerOptions | undefined
+	readonly #emitters: MemoryStoreEmitterMap
 	#pendingSnapshot: MemorySnapshot | undefined
+	#clockSynced = false
 	#tail: Promise<void> = Promise.resolve()
 	#lastTime = 0
 	#destroyed = false
 	#destroyPromise: Promise<void> | undefined
 
 	constructor(options?: MemoryOptions) {
+		const snapshots = new Map<unknown, MemorySnapshot>()
 		const resolved = resolveOptionFields(
 			options,
 			{
@@ -76,7 +104,12 @@ export class MemoryStore {
 							),
 					),
 				),
-				snapshot: optionalOption(isMemorySnapshot),
+				snapshot: optionalOption((value): value is MemorySnapshot => {
+					const owned = captureMemorySnapshot(value)
+					if (owned === undefined) return false
+					snapshots.set(value, owned)
+					return true
+				}),
 				limit: defaultOption(
 					(value): value is number =>
 						isNonNegativeInteger(value) && value >= 1 && value <= MAXIMUM_MEMORY_LIMIT,
@@ -90,11 +123,16 @@ export class MemoryStore {
 				}),
 				claims: optionalGroupOption({
 					on: optionalOption((value): value is EmitterHooks<MemoryClaimManagerEventMap> =>
-						recordOf({ add: isFunction, supersede: isFunction, retract: isFunction }, [
-							'add',
-							'supersede',
-							'retract',
-						])(value),
+						recordOf(
+							{
+								add: isFunction,
+								corroborate: isFunction,
+								contest: isFunction,
+								supersede: isFunction,
+								retract: isFunction,
+							},
+							['add', 'corroborate', 'contest', 'supersede', 'retract'],
+						)(value),
 					),
 					error: optionalOption((value): value is EmitterErrorHandler => isFunction(value)),
 				}),
@@ -114,12 +152,23 @@ export class MemoryStore {
 			{ door: 'Memory', refuse: (fault) => this.refuse(fault) },
 		)
 		this.#limit = resolved.limit
-		this.#artifacts = resolved.artifacts
-		this.#claims = resolved.claims
-		this.#edges = resolved.edges
-		this.#episodes = resolved.episodes
+		this.#emitters = Object.freeze({
+			artifacts: new Emitter<MemoryArtifactManagerEventMap>(
+				pickDefined({ on: resolved.artifacts?.on, error: resolved.artifacts?.error }),
+			),
+			claims: new Emitter<MemoryClaimManagerEventMap>(
+				pickDefined({ on: resolved.claims?.on, error: resolved.claims?.error }),
+			),
+			edges: new Emitter<MemoryEdgeManagerEventMap>(
+				pickDefined({ on: resolved.edges?.on, error: resolved.edges?.error }),
+			),
+			episodes: new Emitter<MemoryEpisodeManagerEventMap>(
+				pickDefined({ on: resolved.episodes?.on, error: resolved.episodes?.error }),
+			),
+		})
 		if (resolved.snapshot !== undefined) {
-			this.#pendingSnapshot = this.copy(resolved.snapshot)
+			this.#pendingSnapshot =
+				snapshots.get(resolved.snapshot) ?? captureMemorySnapshot(resolved.snapshot)
 		}
 		this.#database = createDatabase({
 			driver: resolved.driver ?? createInMemoryDriver(),
@@ -128,24 +177,8 @@ export class MemoryStore {
 		})
 	}
 
-	get destroyed(): boolean {
-		return this.#destroyed
-	}
-
-	get artifacts(): MemoryArtifactManagerOptions | undefined {
-		return this.#artifacts
-	}
-
-	get claims(): MemoryClaimManagerOptions | undefined {
-		return this.#claims
-	}
-
-	get edges(): MemoryEdgeManagerOptions | undefined {
-		return this.#edges
-	}
-
-	get episodes(): MemoryEpisodeManagerOptions | undefined {
-		return this.#episodes
+	get emitters(): MemoryStoreEmitterMap {
+		return this.#emitters
 	}
 
 	alive(): void {
@@ -155,7 +188,13 @@ export class MemoryStore {
 	}
 
 	now(): number {
-		const next = Math.max(Date.now(), this.#lastTime)
+		if (this.#lastTime >= Number.MAX_SAFE_INTEGER) {
+			throw new MemoryError('Memory store clock exceeded maximum safe integer', {
+				code: 'LIMIT',
+				context: { time: this.#lastTime },
+			})
+		}
+		const next = Math.max(Date.now(), this.#lastTime + 1)
 		this.#lastTime = next
 		return next
 	}
@@ -171,68 +210,18 @@ export class MemoryStore {
 		return limit
 	}
 
-	skip(offset?: number): number {
-		if (offset === undefined) return 0
-		if (!isSafeInteger(offset) || offset < 0) {
+	offset(value?: number): number {
+		if (value === undefined) return 0
+		if (!isSafeInteger(value) || value < 0) {
 			throw new MemoryError('Offset must be a non-negative safe integer', {
 				code: 'LIMIT',
-				context: { offset },
+				context: { offset: value },
 			})
 		}
-		return offset
+		return value
 	}
 
-	copy(snapshot: MemorySnapshot): MemorySnapshot {
-		return {
-			artifacts: snapshot.artifacts.map((entry) => ({
-				id: entry.id,
-				category: entry.category,
-				name: entry.name,
-				version: entry.version,
-				hash: entry.hash,
-				...pickDefined({ parent: entry.parent }),
-				payload: cloneJSONValue(entry.payload),
-				time: entry.time,
-			})),
-			claims: snapshot.claims.map((entry) => ({
-				id: entry.id,
-				subject: entry.subject,
-				field: typeof entry.field === 'string' ? entry.field : [...entry.field],
-				value: cloneJSONValue(entry.value),
-				confidence: entry.confidence,
-				status: entry.status,
-				...pickDefined({ predecessor: entry.predecessor, retired: entry.retired }),
-				time: entry.time,
-			})),
-			edges: snapshot.edges.map((entry) => ({
-				id: entry.id,
-				source: entry.source,
-				label: entry.label,
-				target: entry.target,
-				confidence: entry.confidence,
-				status: entry.status,
-				...pickDefined({ retired: entry.retired }),
-				time: entry.time,
-			})),
-			episodes: snapshot.episodes.map((entry) => ({
-				id: entry.id,
-				session: entry.session,
-				category: entry.category,
-				payload: cloneJSONValue(entry.payload),
-				time: entry.time,
-			})),
-			supports: snapshot.supports.map((entry) => ({
-				claim: entry.claim,
-				episode: entry.episode,
-			})),
-			grounds: snapshot.grounds.map((entry) => ({
-				edge: entry.edge,
-				episode: entry.episode,
-			})),
-		}
-	}
-
-	abort(signal?: AbortSignal): void {
+	check(signal?: AbortSignal): void {
 		if (signal?.aborted) {
 			throw new MemoryError('Memory operation aborted', {
 				code: 'ABORT',
@@ -302,16 +291,8 @@ export class MemoryStore {
 			defer: (action: () => void) => void,
 		) => Promise<R>,
 		options?: OperationOptions,
-		skipSeed = false,
 	): Promise<R> {
-		const resolved = this.options(options)
-		this.alive()
-		this.abort(resolved?.signal)
-		const previous = this.#tail
-		const gate = Promise.withResolvers<void>()
-		this.#tail = gate.promise
-		await previous
-		return this.#invoke(work, gate.resolve, resolved, skipSeed)
+		return this.#execute(work, options, false)
 	}
 
 	async transact<R>(
@@ -320,21 +301,402 @@ export class MemoryStore {
 			defer: (action: () => void) => void,
 		) => Promise<R>,
 		options?: OperationOptions,
-		skipSeed = false,
 	): Promise<R> {
-		return this.execute(
-			(database, defer) => database.transaction((storage) => work(storage, defer), options),
+		return this.#transact(work, options, false)
+	}
+
+	async episode(
+		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		input: MemoryEpisodeInput,
+		options: OperationOptions | undefined,
+		defer: (action: () => void) => void,
+	): Promise<MemoryEpisode> {
+		const episodesTable = storage.table('episodes')
+		if (input.id !== undefined && (await episodesTable.has(input.id))) {
+			throw new MemoryError('Episode id already exists', {
+				code: 'VALUE',
+				context: { id: input.id },
+			})
+		}
+		const id = input.id ?? crypto.randomUUID()
+		const row: RowOf<typeof MEMORY_TABLES.episodes> = {
+			id,
+			session: input.session,
+			category: input.category,
+			payload: cloneJSONValue(input.payload),
+			time: this.now(),
+		}
+		await episodesTable.add(row, options)
+		defer(() => {
+			this.#emitters.episodes.emit('add', id)
+		})
+		return hydrateMemoryEpisode(row)
+	}
+
+	async artifact(
+		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		input: MemoryArtifactInput,
+		options: OperationOptions | undefined,
+		defer: (action: () => void) => void,
+	): Promise<MemoryArtifact> {
+		const table = storage.table('artifacts')
+		if (input.parent !== undefined && !(await table.has(input.parent))) {
+			throw new MemoryError('Artifact parent does not exist', {
+				code: 'MISSING',
+				context: { parent: input.parent },
+			})
+		}
+		const rows = await table.records(
+			{
+				conditions: [
+					{ column: 'category', operator: 'equals', values: [input.category], connector: 'and' },
+					{ column: 'name', operator: 'equals', values: [input.name], connector: 'and' },
+				],
+				order: [{ column: 'version', direction: 'descending' }],
+				limit: 1,
+			},
+			options,
+		)
+		const latest = rows[0]
+		if (
+			latest !== undefined &&
+			latest.hash === input.hash &&
+			latest.parent === input.parent &&
+			canonicalStringify(latest.payload) === canonicalStringify(input.payload)
+		) {
+			return hydrateMemoryArtifact(latest)
+		}
+		if (latest !== undefined && latest.version >= Number.MAX_SAFE_INTEGER) {
+			throw new MemoryError('Artifact version exceeded maximum safe integer', {
+				code: 'LIMIT',
+				context: { category: input.category, name: input.name, version: latest.version },
+			})
+		}
+		const version = latest === undefined ? 1 : latest.version + 1
+		const id = JSON.stringify([input.category, input.name, version])
+		if (input.parent !== undefined) {
+			const seen = new Set<string>()
+			const chain: string[] = [input.parent]
+			for (const ancestorId of chain) {
+				if (ancestorId === id) {
+					throw new MemoryError('Artifact parent would create a lineage cycle', {
+						code: 'VALUE',
+						context: { id, parent: input.parent },
+					})
+				}
+				if (seen.has(ancestorId)) break
+				seen.add(ancestorId)
+				this.check(options?.signal)
+				const ancestor = await table.get(ancestorId)
+				if (ancestor?.parent !== undefined) chain.push(ancestor.parent)
+			}
+		}
+		const row: RowOf<typeof MEMORY_TABLES.artifacts> = {
+			id,
+			category: input.category,
+			name: input.name,
+			version,
+			hash: input.hash,
+			...pickDefined({ parent: input.parent }),
+			payload: cloneJSONValue(input.payload),
+			time: this.now(),
+		}
+		await table.add(row, options)
+		defer(() => {
+			this.#emitters.artifacts.emit('add', id)
+		})
+		return hydrateMemoryArtifact(row)
+	}
+
+	async claim(
+		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		input: MemoryClaimInput,
+		options: OperationOptions | undefined,
+		defer: (action: () => void) => void,
+	): Promise<MemoryClaim> {
+		if (input.episode !== undefined && !(await storage.table('episodes').has(input.episode))) {
+			throw new MemoryError('Grounding episode does not exist', {
+				code: 'MISSING',
+				context: { episode: input.episode },
+			})
+		}
+		const encodedField = encodeMemoryField(input.field)
+		const activeRows = await this.#activeClaimsOnSubject(storage, input.subject, options)
+		refuseMemoryClaimOverlap(input.subject, input.field, activeRows)
+		const sameField = activeRows.filter((row) => row.field === encodedField)
+		const canonicalValue = canonicalStringify(input.value)
+		const matching = sameField.find((row) => canonicalStringify(row.value) === canonicalValue)
+		const repository = createRelationManager({
+			storage,
+			relations: MEMORY_RELATIONS,
+		}).repository('claims')
+		if (matching !== undefined) {
+			const linked =
+				input.episode !== undefined &&
+				!(await storage.table('supports').has(computeLinkKey(matching.id, input.episode)))
+			if (linked && input.episode !== undefined) {
+				await repository.link(matching.id, 'sources', input.episode, options)
+			}
+			const confidenceChanged =
+				input.confidence !== undefined && input.confidence !== matching.confidence
+			const nextConfidence = confidenceChanged ? input.confidence : matching.confidence
+			if (confidenceChanged && nextConfidence !== undefined) {
+				await storage.table('claims').update(matching.id, { confidence: nextConfidence }, options)
+			}
+			if (linked || confidenceChanged) {
+				defer(() => {
+					this.#emitters.claims.emit('corroborate', matching.id)
+				})
+			}
+			return hydrateMemoryClaim({ ...matching, confidence: nextConfidence ?? matching.confidence })
+		}
+		const incumbent = sameField.find((row) => row.status === 'held') ?? sameField[0]
+		const id = crypto.randomUUID()
+		const status: MemoryClaimStatus = incumbent === undefined ? 'held' : 'contested'
+		const row: RowOf<typeof MEMORY_TABLES.claims> = {
+			id,
+			subject: input.subject,
+			field: encodedField,
+			value: cloneJSONValue(input.value),
+			confidence: input.confidence ?? 1,
+			status,
+			...pickDefined({ predecessor: incumbent?.id }),
+			time: this.now(),
+		}
+		await storage.table('claims').add(row, options)
+		if (input.episode !== undefined) {
+			await repository.link(id, 'sources', input.episode, options)
+		}
+		defer(() => {
+			this.#emitters.claims.emit('add', id)
+		})
+		if (incumbent !== undefined) {
+			defer(() => {
+				this.#emitters.claims.emit('contest', id, incumbent.id)
+			})
+		}
+		return hydrateMemoryClaim(row)
+	}
+
+	async supersede(
+		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		input: MemoryRevisionInput,
+		options: OperationOptions | undefined,
+		defer: (action: () => void) => void,
+	): Promise<MemoryClaim> {
+		if (!(await storage.table('episodes').has(input.episode))) {
+			throw new MemoryError('Grounding episode does not exist', {
+				code: 'MISSING',
+				context: { episode: input.episode },
+			})
+		}
+		const encodedField = encodeMemoryField(input.field)
+		const activeRows = await this.#activeClaimsOnSubject(storage, input.subject, options)
+		refuseMemoryClaimOverlap(input.subject, input.field, activeRows)
+		const sameField = activeRows.filter((row) => row.field === encodedField)
+		const held = sameField.find((row) => row.status === 'held') ?? sameField[0]
+		if (held === undefined) {
+			throw new MemoryError('No active claim exists on target subject and field', {
+				code: 'MISSING',
+				context: { subject: input.subject, field: input.field },
+			})
+		}
+		const now = this.now()
+		const retiredIds = sameField.map((row) => row.id)
+		const claimsTable = storage.table('claims')
+		await claimsTable.update(retiredIds, { status: 'superseded', retired: now }, options)
+		const id = crypto.randomUUID()
+		const status: MemoryClaimStatus = 'held'
+		const row: RowOf<typeof MEMORY_TABLES.claims> = {
+			id,
+			subject: input.subject,
+			field: encodedField,
+			value: cloneJSONValue(input.value),
+			confidence: input.confidence ?? 1,
+			status,
+			predecessor: held.id,
+			time: now,
+		}
+		await claimsTable.add(row, options)
+		const repository = createRelationManager({
+			storage,
+			relations: MEMORY_RELATIONS,
+		}).repository('claims')
+		await repository.link(id, 'sources', input.episode, options)
+		defer(() => {
+			this.#emitters.claims.emit('add', id)
+		})
+		for (const predecessorId of retiredIds) {
+			defer(() => {
+				this.#emitters.claims.emit('supersede', id, predecessorId)
+			})
+		}
+		return hydrateMemoryClaim(row)
+	}
+
+	async edge(
+		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		input: MemoryEdgeInput,
+		options: OperationOptions | undefined,
+		defer: (action: () => void) => void,
+	): Promise<MemoryEdge> {
+		if (input.episode !== undefined && !(await storage.table('episodes').has(input.episode))) {
+			throw new MemoryError('Grounding episode does not exist', {
+				code: 'MISSING',
+				context: { episode: input.episode },
+			})
+		}
+		const id = JSON.stringify([input.source, input.label, input.target])
+		const edgesTable = storage.table('edges')
+		const repository = createRelationManager({
+			storage,
+			relations: MEMORY_RELATIONS,
+		}).repository('edges')
+		const existing = await edgesTable.get(id)
+		if (existing === undefined) {
+			const status: MemoryEdgeStatus = 'held'
+			const row: RowOf<typeof MEMORY_TABLES.edges> = {
+				id,
+				source: input.source,
+				label: input.label,
+				target: input.target,
+				confidence: input.confidence ?? 1,
+				status,
+				time: this.now(),
+			}
+			await edgesTable.add(row, options)
+			if (input.episode !== undefined) {
+				await repository.link(id, 'sources', input.episode, options)
+			}
+			defer(() => {
+				this.#emitters.edges.emit('add', id)
+			})
+			return hydrateMemoryEdge(row)
+		}
+		if (existing.status === 'retracted') {
+			const status: MemoryEdgeStatus = 'held'
+			// Use set without retired so the optional property stays absent across every driver.
+			const row: RowOf<typeof MEMORY_TABLES.edges> = {
+				id,
+				source: input.source,
+				label: input.label,
+				target: input.target,
+				confidence: input.confidence ?? existing.confidence,
+				status,
+				time: this.now(),
+			}
+			await edgesTable.set(row, options)
+			if (input.episode !== undefined) {
+				await repository.link(id, 'sources', input.episode, options)
+			}
+			defer(() => {
+				this.#emitters.edges.emit('add', id)
+			})
+			return hydrateMemoryEdge(row)
+		}
+		if (input.episode !== undefined) {
+			await repository.link(id, 'sources', input.episode, options)
+		}
+		if (input.confidence !== undefined && input.confidence !== existing.confidence) {
+			const row: RowOf<typeof MEMORY_TABLES.edges> = {
+				id: existing.id,
+				source: existing.source,
+				label: existing.label,
+				target: existing.target,
+				confidence: input.confidence,
+				status: 'held',
+				time: existing.time,
+			}
+			await edgesTable.set(row, options)
+			return hydrateMemoryEdge(row)
+		}
+		return hydrateMemoryEdge(existing)
+	}
+
+	async seed(snapshot: MemorySnapshot, options?: OperationOptions): Promise<void> {
+		this.alive()
+		const resolved = this.options(options)
+		this.check(resolved?.signal)
+		const copy = captureMemorySnapshot(snapshot)
+		if (copy === undefined) {
+			throw new MemoryError('Invalid memory snapshot', { code: 'SNAPSHOT' })
+		}
+		await this.#transact((storage) => this.#seed(storage, copy, resolved), resolved, true)
+	}
+
+	async empty(options?: OperationOptions): Promise<void> {
+		this.alive()
+		const resolved = this.options(options)
+		await this.#transact((storage) => this.#empty(storage), resolved, true)
+	}
+
+	destroy(teardown: () => void): Promise<void> {
+		if (this.#destroyPromise !== undefined) return this.#destroyPromise
+		this.#destroyed = true
+		const previous = this.#tail
+		const gate = Promise.withResolvers<void>()
+		this.#tail = gate.promise
+		const promise = this.#close(previous, teardown, gate.resolve)
+		this.#destroyPromise = promise
+		return promise
+	}
+
+	async #execute<R>(
+		work: (
+			database: DatabaseInterface<typeof MEMORY_TABLES>,
+			defer: (action: () => void) => void,
+		) => Promise<R>,
+		options: OperationOptions | undefined,
+		skipSeed: boolean,
+	): Promise<R> {
+		const resolved = this.options(options)
+		this.alive()
+		this.check(resolved?.signal)
+		const previous = this.#tail
+		const gate = Promise.withResolvers<void>()
+		this.#tail = gate.promise
+		await previous
+		return this.#invoke(work, gate.resolve, resolved, skipSeed)
+	}
+
+	async #transact<R>(
+		work: (
+			storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+			defer: (action: () => void) => void,
+		) => Promise<R>,
+		options: OperationOptions | undefined,
+		skipSeed: boolean,
+	): Promise<R> {
+		return this.#execute(
+			async (database, defer) => {
+				const priorTime = this.#lastTime
+				const priorSynced = this.#clockSynced
+				try {
+					const result = await database.transaction(async (storage) => {
+						if (!this.#clockSynced && !skipSeed) {
+							await this.#syncClock(storage, options)
+						}
+						return work(storage, defer)
+					}, options)
+					this.#clockSynced = true
+					return result
+				} catch (error) {
+					this.#lastTime = priorTime
+					this.#clockSynced = priorSynced
+					throw error
+				}
+			},
 			options,
 			skipSeed,
 		)
 	}
 
-	async seed(
+	async #seed(
 		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
 		snapshot: MemorySnapshot,
 		options?: OperationOptions,
 	): Promise<void> {
-		await this.empty(storage)
+		await this.#empty(storage)
 		if (snapshot.artifacts.length > 0) {
 			await storage.table('artifacts').add(
 				snapshot.artifacts.map((entry) => ({
@@ -412,9 +774,16 @@ export class MemoryStore {
 				options,
 			)
 		}
+		const maxSeeded = computeMemoryMaximumTimestamp([
+			...snapshot.artifacts.map((entry) => entry.time),
+			...snapshot.claims.flatMap((entry) => [entry.time, entry.retired]),
+			...snapshot.edges.flatMap((entry) => [entry.time, entry.retired]),
+			...snapshot.episodes.map((entry) => entry.time),
+		])
+		if (maxSeeded > this.#lastTime) this.#lastTime = maxSeeded
 	}
 
-	async empty(storage: DatabaseStorageInterface<typeof MEMORY_TABLES>): Promise<void> {
+	async #empty(storage: DatabaseStorageInterface<typeof MEMORY_TABLES>): Promise<void> {
 		await storage.table('grounds').clear()
 		await storage.table('supports').clear()
 		await storage.table('episodes').clear()
@@ -423,15 +792,33 @@ export class MemoryStore {
 		await storage.table('artifacts').clear()
 	}
 
-	destroy(teardown: () => void): Promise<void> {
-		if (this.#destroyPromise !== undefined) return this.#destroyPromise
-		this.#destroyed = true
-		const previous = this.#tail
-		const gate = Promise.withResolvers<void>()
-		this.#tail = gate.promise
-		const promise = this.#close(previous, teardown, gate.resolve)
-		this.#destroyPromise = promise
-		return promise
+	async #activeClaimsOnSubject(
+		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		subject: string,
+		options: OperationOptions | undefined,
+	): Promise<ReadonlyArray<RowOf<typeof MEMORY_TABLES.claims>>> {
+		const table = storage.table('claims')
+		const held = await table.records(
+			{
+				conditions: [
+					{ column: 'subject', operator: 'equals', values: [subject], connector: 'and' },
+					{ column: 'status', operator: 'equals', values: ['held'], connector: 'and' },
+				],
+			},
+			options,
+		)
+		const contested = await table.records(
+			{
+				conditions: [
+					{ column: 'subject', operator: 'equals', values: [subject], connector: 'and' },
+					{ column: 'status', operator: 'equals', values: ['contested'], connector: 'and' },
+				],
+			},
+			options,
+		)
+		return [...held, ...contested].sort(
+			(left, right) => left.time - right.time || comparePrimitives(left.id, right.id),
+		)
 	}
 
 	async #invoke<R>(
@@ -446,7 +833,7 @@ export class MemoryStore {
 		const pending: Array<() => void> = []
 		try {
 			this.alive()
-			this.abort(options?.signal)
+			this.check(options?.signal)
 			if (!skipSeed) await this.#hydrate(options)
 			const result = await work(this.#database, (action) => {
 				pending.push(action)
@@ -458,15 +845,62 @@ export class MemoryStore {
 			throw this.#translate(error)
 		} finally {
 			release()
-			for (const action of pending) action()
+			if (!this.#destroyed) {
+				for (const action of pending) action()
+			}
 		}
 	}
 
 	async #hydrate(options: OperationOptions | undefined): Promise<void> {
 		const snapshot = this.#pendingSnapshot
 		if (snapshot === undefined) return
-		await this.#database.transaction((storage) => this.seed(storage, snapshot, options), options)
-		this.#pendingSnapshot = undefined
+		const priorTime = this.#lastTime
+		const priorSynced = this.#clockSynced
+		try {
+			await this.#database.transaction(async (storage) => {
+				const tables: ReadonlyArray<keyof typeof MEMORY_TABLES> = [
+					'artifacts',
+					'claims',
+					'edges',
+					'episodes',
+					'supports',
+					'grounds',
+				]
+				for (const name of tables) {
+					const existing = await storage.table(name).records({ limit: 1 }, options)
+					if (existing.length > 0) {
+						throw new MemoryError(`Cannot seed non-empty table '${name}' from initial snapshot`, {
+							code: 'SNAPSHOT',
+							context: { table: name },
+						})
+					}
+				}
+				await this.#seed(storage, snapshot, options)
+			}, options)
+			this.#pendingSnapshot = undefined
+			this.#clockSynced = true
+		} catch (error) {
+			this.#lastTime = priorTime
+			this.#clockSynced = priorSynced
+			throw error
+		}
+	}
+
+	async #syncClock(
+		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		options: OperationOptions | undefined,
+	): Promise<void> {
+		const maxStored = computeMemoryMaximumTimestamp(
+			await Promise.all([
+				storage.table('artifacts').aggregate('maximum', 'time', undefined, options),
+				storage.table('claims').aggregate('maximum', 'time', undefined, options),
+				storage.table('claims').aggregate('maximum', 'retired', undefined, options),
+				storage.table('edges').aggregate('maximum', 'time', undefined, options),
+				storage.table('edges').aggregate('maximum', 'retired', undefined, options),
+				storage.table('episodes').aggregate('maximum', 'time', undefined, options),
+			]),
+		)
+		if (maxStored > this.#lastTime) this.#lastTime = maxStored
 	}
 
 	async #close(previous: Promise<void>, teardown: () => void, release: () => void): Promise<void> {
@@ -476,6 +910,10 @@ export class MemoryStore {
 			await this.#database.close()
 		} finally {
 			teardown()
+			this.#emitters.artifacts.destroy()
+			this.#emitters.claims.destroy()
+			this.#emitters.edges.destroy()
+			this.#emitters.episodes.destroy()
 			release()
 		}
 	}
@@ -485,13 +923,21 @@ export class MemoryStore {
 			if (error.code === 'ABORTED') {
 				return new MemoryError(error.message, {
 					code: 'ABORT',
-					cause: error,
 					...pickDefined({ context: error.context }),
+					cause: error,
 				})
 			}
-			if (error.code === 'CLOSED' && this.#destroyed) {
-				return new MemoryError('Memory has been destroyed', {
-					code: 'DESTROYED',
+			if (error.code === 'VALIDATION') {
+				return new MemoryError(error.message, {
+					code: 'VALUE',
+					...pickDefined({ context: error.context }),
+					cause: error,
+				})
+			}
+			if (error.code === 'NOT_FOUND') {
+				return new MemoryError(error.message, {
+					code: 'MISSING',
+					...pickDefined({ context: error.context }),
 					cause: error,
 				})
 			}

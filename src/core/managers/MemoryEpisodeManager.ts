@@ -1,26 +1,22 @@
-import type { Condition, OperationOptions, RowOf } from '@orkestrel/database'
+import type { Condition, OperationOptions } from '@orkestrel/database'
 import type { EmitterInterface } from '@orkestrel/emitter'
-import type { MemoryStore } from '../MemoryStore.js'
-import type { MEMORY_TABLES } from '../schemas.js'
 import type {
 	MemoryEpisode,
 	MemoryEpisodeInput,
 	MemoryEpisodeManagerEventMap,
 	MemoryEpisodeManagerInterface,
-	MemoryEpisodeManagerOptions,
 	MemoryEpisodeQuery,
+	MemoryStoreInterface,
 } from '../types.js'
 import {
-	cloneJSONValue,
 	isInstance,
 	isNonEmptyString,
 	isNonNegativeInteger,
 	isSafeInteger,
 	optionalOption,
-	pickDefined,
 	resolveOptionFields,
 } from '@orkestrel/contract'
-import { Emitter } from '@orkestrel/emitter'
+import { cloneMemoryEpisodeInput, hydrateMemoryEpisode } from '../cloners.js'
 import { MAXIMUM_MEMORY_LIMIT } from '../constants.js'
 import { MemoryError } from '../errors.js'
 import { isMemoryEpisodeInput } from '../validators.js'
@@ -28,22 +24,25 @@ import { isMemoryEpisodeInput } from '../validators.js'
 /**
  * Manages append-only episodic event records inside {@link Memory}.
  *
- * @remarks
- * Kept internal to `Memory` so episodic writes share the serialized database boundary and post-commit emitter ordering.
+ * @example
+ * ```ts
+ * import { MemoryEpisodeManager, MemoryStore } from '@orkestrel/memory'
+ *
+ * const store = new MemoryStore()
+ * const episodes = new MemoryEpisodeManager(store)
+ * await episodes.episodes()
+ * await store.destroy(() => undefined)
+ * ```
  */
 export class MemoryEpisodeManager implements MemoryEpisodeManagerInterface {
-	readonly #store: MemoryStore
-	readonly #emitter: Emitter<MemoryEpisodeManagerEventMap>
+	readonly #store: MemoryStoreInterface
 
-	constructor(store: MemoryStore, options?: MemoryEpisodeManagerOptions) {
+	constructor(store: MemoryStoreInterface) {
 		this.#store = store
-		this.#emitter = new Emitter<MemoryEpisodeManagerEventMap>(
-			pickDefined({ on: options?.on, error: options?.error }),
-		)
 	}
 
 	get emitter(): EmitterInterface<MemoryEpisodeManagerEventMap> {
-		return this.#emitter
+		return this.#store.emitters.episodes
 	}
 
 	async episode(id: string, options?: OperationOptions): Promise<MemoryEpisode | undefined> {
@@ -57,7 +56,7 @@ export class MemoryEpisodeManager implements MemoryEpisodeManagerInterface {
 		const opOptions = this.#store.options(options)
 		return this.#store.execute(async (db) => {
 			const row = await db.table('episodes').get(id)
-			return row === undefined ? undefined : this.#hydrate(row)
+			return row === undefined ? undefined : hydrateMemoryEpisode(row)
 		}, opOptions)
 	}
 
@@ -90,7 +89,7 @@ export class MemoryEpisodeManager implements MemoryEpisodeManagerInterface {
 					)
 		const opOptions = resolved?.signal === undefined ? undefined : { signal: resolved.signal }
 		const limit = this.#store.bound(resolved?.limit)
-		const offset = this.#store.skip(resolved?.offset)
+		const offset = this.#store.offset(resolved?.offset)
 		const conditions: Condition[] = []
 		if (resolved?.session !== undefined) {
 			conditions.push({
@@ -121,7 +120,7 @@ export class MemoryEpisodeManager implements MemoryEpisodeManagerInterface {
 				},
 				opOptions,
 			)
-			return rows.map((row) => this.#hydrate(row))
+			return rows.map((row) => hydrateMemoryEpisode(row))
 		}, opOptions)
 	}
 
@@ -131,30 +130,10 @@ export class MemoryEpisodeManager implements MemoryEpisodeManagerInterface {
 			throw new MemoryError('Invalid episode input', { code: 'VALUE' })
 		}
 		const opOptions = this.#store.options(options)
-		return this.#store.transact(async (tx, defer) => {
-			const id = crypto.randomUUID()
-			const row: RowOf<typeof MEMORY_TABLES.episodes> = {
-				id,
-				session: input.session,
-				category: input.category,
-				payload: cloneJSONValue(input.payload),
-				time: this.#store.now(),
-			}
-			await tx.table('episodes').add(row, opOptions)
-			defer(() => {
-				this.#emitter.emit('add', id)
-			})
-			return this.#hydrate(row)
-		}, opOptions)
-	}
-
-	#hydrate(row: RowOf<typeof MEMORY_TABLES.episodes>): MemoryEpisode {
-		return {
-			id: row.id,
-			session: row.session,
-			category: row.category,
-			payload: cloneJSONValue(row.payload),
-			time: row.time,
-		}
+		const copy = cloneMemoryEpisodeInput(input)
+		return this.#store.transact(
+			(tx, defer) => this.#store.episode(tx, copy, opOptions, defer),
+			opOptions,
+		)
 	}
 }

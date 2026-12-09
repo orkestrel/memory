@@ -22,7 +22,7 @@ describe('memory constants', () => {
 			'SNAPSHOT',
 			'ABORT',
 		])
-		expect(MEMORY_CLAIM_STATUSES).toEqual(['held', 'superseded', 'retracted'])
+		expect(MEMORY_CLAIM_STATUSES).toEqual(['held', 'contested', 'superseded', 'retracted'])
 		expect(MEMORY_EDGE_STATUSES).toEqual(['held', 'retracted'])
 		expect(DEFAULT_MEMORY_LIMIT).toBe(50)
 		expect(MAXIMUM_MEMORY_LIMIT).toBe(500)

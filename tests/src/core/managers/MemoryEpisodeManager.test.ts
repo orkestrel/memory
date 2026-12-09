@@ -25,6 +25,29 @@ describe('memory episode manager', () => {
 		await memory.destroy()
 	})
 
+	it('accepts caller-assigned episode ids and rejects duplicates with VALUE', async () => {
+		const memory = createMemory()
+		const assigned = await memory.episodes.add({
+			id: 'custom-ep-1',
+			session: 's1',
+			category: 'user',
+			payload: { text: 'assigned' },
+		})
+		expect(assigned.id).toBe('custom-ep-1')
+		expect(await memory.episodes.episode('custom-ep-1')).toEqual(assigned)
+		await expectMemoryErrorCode(
+			() =>
+				memory.episodes.add({
+					id: 'custom-ep-1',
+					session: 's1',
+					category: 'user',
+					payload: { text: 'duplicate' },
+				}),
+			'VALUE',
+		)
+		await memory.destroy()
+	})
+
 	it('rejects malformed episode ids, inputs, and invalid page limits', async () => {
 		const memory = createMemory()
 		const badId = await expectMemoryErrorCode(() => memory.episodes.episode(''), 'VALUE')

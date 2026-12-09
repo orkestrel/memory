@@ -1,12 +1,16 @@
 import type { FieldPath } from '@orkestrel/contract'
+import type { RowOf } from '@orkestrel/database'
+import type { MEMORY_TABLES } from './schemas.js'
 import type { MemoryClaim, MemoryEdge, MemoryRecall } from './types.js'
 import {
 	attempt,
 	canonicalStringify,
 	cloneJSONValue,
+	comparePrimitives,
 	isArray,
 	isNonEmptyString,
 	isRecord,
+	parseJSONAs,
 } from '@orkestrel/contract'
 import { MemoryError } from './errors.js'
 import { isMemoryClaim, isMemoryEdge, isMemoryFieldPath, isMemoryRecall } from './validators.js'
@@ -70,18 +74,18 @@ export function encodeMemoryField(field: FieldPath): string {
 }
 
 /**
- * Projects held claims for `subject` inside a {@link MemoryRecall} onto a plain subject record.
+ * Projects undisputed held claims for `subject` inside a {@link MemoryRecall} onto a plain subject record.
  *
  * @param recall - Deeply frozen recall output
- * @param subject - Subject identifier whose held claims populate the returned record
+ * @param subject - Subject identifier whose undisputed held claims populate the returned record
  * @returns Plain nested object holding resolved claim values for `subject`
- * @throws {@link MemoryError} Thrown with code `'VALUE'` when inputs are invalid or contain forbidden prototype keys
+ * @throws {@link MemoryError} Thrown with code `'MISSING'` when `subject` was absent from `recall.subjects`, `'LIMIT'` when `subject` is partial, or `'VALUE'` when inputs are invalid, overlap, or contain forbidden prototype keys
  *
  * @example
  * ```ts
  * import { recallToSubject } from '@orkestrel/memory'
  *
- * recallToSubject({ subjects: ['alice'], claims: [], edges: [], truncated: false }, 'alice') // {}
+ * recallToSubject({ subjects: ['alice'], claims: [], contested: [], edges: [], partial: [], truncated: false }, 'alice') // {}
  * ```
  */
 export function recallToSubject(
@@ -97,10 +101,40 @@ export function recallToSubject(
 			context: { subject },
 		})
 	}
+	if (!recall.subjects.includes(subject)) {
+		throw new MemoryError('Subject was not included in recall', {
+			code: 'MISSING',
+			context: { subject },
+		})
+	}
+	if (recall.partial.includes(subject)) {
+		throw new MemoryError('Recalled claims for subject are partial', {
+			code: 'LIMIT',
+			context: { subject },
+		})
+	}
+	const contestedForSubject = recall.contested.filter((claim) => claim.subject === subject)
+	const contestedSegments = contestedForSubject.map((claim) => splitMemoryField(claim.field))
+	const contestedFields = new Set(
+		contestedForSubject.map((claim) => encodeMemoryField(claim.field)),
+	)
 	const ordered: Array<{ readonly claim: MemoryClaim; readonly segments: readonly string[] }> = []
 	for (const claim of recall.claims) {
 		if (claim.subject !== subject || claim.status !== 'held') continue
-		const segments = typeof claim.field === 'string' ? [claim.field] : claim.field
+		const segments = splitMemoryField(claim.field)
+		if (
+			contestedSegments.some(
+				(contested) =>
+					hasStrictMemoryFieldPrefix(segments, contested) ||
+					hasStrictMemoryFieldPrefix(contested, segments),
+			)
+		) {
+			throw new MemoryError('Recalled claims contain overlapping field paths', {
+				code: 'VALUE',
+				context: { subject },
+			})
+		}
+		if (contestedFields.has(encodeMemoryField(claim.field))) continue
 		for (const segment of segments) {
 			if (segment === '__proto__' || segment === 'constructor' || segment === 'prototype') {
 				throw new MemoryError('Field path contains a forbidden prototype segment', {
@@ -112,6 +146,23 @@ export function recallToSubject(
 		ordered.push({ claim, segments })
 	}
 	ordered.sort((left, right) => left.segments.length - right.segments.length)
+	for (let left = 0; left < ordered.length; left += 1) {
+		const outer = ordered[left]
+		if (outer === undefined) continue
+		for (let right = left + 1; right < ordered.length; right += 1) {
+			const inner = ordered[right]
+			if (inner === undefined) continue
+			if (
+				outer.segments.length <= inner.segments.length &&
+				outer.segments.every((segment, index) => inner.segments[index] === segment)
+			) {
+				throw new MemoryError('Recalled claims contain overlapping field paths', {
+					code: 'VALUE',
+					context: { subject },
+				})
+			}
+		}
+	}
 	const root: Record<string, unknown> = {}
 	for (const { claim, segments } of ordered) {
 		const target = segments.slice(0, -1).reduce<Record<string, unknown>>((cursor, segment) => {
@@ -225,4 +276,178 @@ export function renderMemoryEdge(edge: MemoryEdge): string {
 	const confidence = edge.confidence === 1 ? '' : ` (confidence: ${edge.confidence})`
 	const status = edge.status === 'held' ? '' : ` [${edge.status}]`
 	return `${edge.source} -[${edge.label}]-> ${edge.target}${confidence}${status}`
+}
+
+/**
+ * Normalizes single-element array field paths to plain string keys while copying multi-segment paths.
+ *
+ * @param field - Validated field path
+ * @returns Canonical field path
+ *
+ * @example
+ * ```ts
+ * import { normalizeMemoryField } from '@orkestrel/memory'
+ *
+ * normalizeMemoryField(['age']) // 'age'
+ * ```
+ */
+export function normalizeMemoryField(field: FieldPath): FieldPath {
+	if (typeof field === 'string') return field
+	return field.length === 1 ? (field[0] ?? field) : [...field]
+}
+
+/**
+ * Splits a string or tuple {@link FieldPath} into an immutable segment array.
+ *
+ * @param field - Field path
+ * @returns Ordered segment list
+ *
+ * @example
+ * ```ts
+ * import { splitMemoryField } from '@orkestrel/memory'
+ *
+ * splitMemoryField('age') // ['age']
+ * ```
+ */
+export function splitMemoryField(field: FieldPath): readonly string[] {
+	return typeof field === 'string' ? [field] : field
+}
+
+/**
+ * Checks whether `left` is a strict segment-boundary prefix of `right`.
+ *
+ * @param left - Candidate ancestor path segments
+ * @param right - Candidate descendant path segments
+ * @returns True if `left` strictly prefixes `right`
+ *
+ * @example
+ * ```ts
+ * import { hasStrictMemoryFieldPrefix } from '@orkestrel/memory'
+ *
+ * hasStrictMemoryFieldPrefix(['profile'], ['profile', 'age']) // true
+ * ```
+ */
+export function hasStrictMemoryFieldPrefix(
+	left: readonly string[],
+	right: readonly string[],
+): boolean {
+	if (left.length >= right.length) return false
+	return left.every((segment, index) => right[index] === segment)
+}
+
+/**
+ * Computes the highest defined non-negative timestamp in `values` (`0` when all are omitted).
+ *
+ * @param values - Candidate timestamp readings
+ * @returns Maximum defined timestamp or `0`
+ *
+ * @example
+ * ```ts
+ * import { computeMemoryMaximumTimestamp } from '@orkestrel/memory'
+ *
+ * computeMemoryMaximumTimestamp([undefined, 12, 40]) // 40
+ * ```
+ */
+export function computeMemoryMaximumTimestamp(values: ReadonlyArray<number | undefined>): number {
+	return values.reduce<number>(
+		(highest, value) => (value !== undefined && value > highest ? value : highest),
+		0,
+	)
+}
+
+/**
+ * Refuses ancestor/descendant field-path overlaps against active claim rows for a subject.
+ *
+ * @param subject - Subject identifier
+ * @param field - Candidate claim field path
+ * @param activeRows - Active (`held` or `contested`) rows stored for `subject`
+ * @throws {@link MemoryError} Thrown with code `'VALUE'` when an ancestor or descendant overlap exists
+ *
+ * @example
+ * ```ts
+ * import { refuseMemoryClaimOverlap } from '@orkestrel/memory'
+ *
+ * refuseMemoryClaimOverlap('alice', ['profile', 'age'], [])
+ * ```
+ */
+export function refuseMemoryClaimOverlap(
+	subject: string,
+	field: FieldPath,
+	activeRows: ReadonlyArray<RowOf<typeof MEMORY_TABLES.claims>>,
+): void {
+	const targetSegments = splitMemoryField(field)
+	for (const existing of activeRows) {
+		const existingField = parseJSONAs(existing.field, isMemoryFieldPath)
+		if (existingField === undefined) continue
+		const normalized =
+			typeof existingField === 'string'
+				? existingField
+				: existingField.length === 1
+					? (existingField[0] ?? existingField)
+					: existingField
+		const existingSegments = splitMemoryField(normalized)
+		if (
+			hasStrictMemoryFieldPrefix(existingSegments, targetSegments) ||
+			hasStrictMemoryFieldPrefix(targetSegments, existingSegments)
+		) {
+			throw new MemoryError('Claim field path overlaps an existing active claim path', {
+				code: 'VALUE',
+				context: { subject, field, existing: normalized },
+			})
+		}
+	}
+}
+
+/**
+ * Checks whether a stored claim field matches or descends from any target field prefix in `targets`.
+ *
+ * @param claimField - Stored claim field path
+ * @param targets - Normalized segment-list targets to forget
+ * @returns True if the claim matches any target prefix; false otherwise
+ *
+ * @example
+ * ```ts
+ * import { matchesForgottenMemoryField } from '@orkestrel/memory'
+ *
+ * matchesForgottenMemoryField(['profile', 'age'], [['profile']]) // true
+ * ```
+ */
+export function matchesForgottenMemoryField(
+	claimField: FieldPath,
+	targets: ReadonlyArray<readonly string[]>,
+): boolean {
+	const segments = splitMemoryField(claimField)
+	return targets.some(
+		(target) =>
+			target.length <= segments.length &&
+			target.every((segment, index) => segments[index] === segment),
+	)
+}
+
+/**
+ * Orders two stored claim rows canonically by `(subject, field, id)`.
+ *
+ * @param left - First stored claim row
+ * @param right - Second stored claim row
+ * @returns Comparison sign
+ *
+ * @example
+ * ```ts
+ * import { compareMemoryClaimRow } from '@orkestrel/memory'
+ *
+ * compareMemoryClaimRow(
+ * 	{ id: 'c1', subject: 'alice', field: '["age"]', value: 30, confidence: 1, status: 'held', time: 1 },
+ * 	{ id: 'c2', subject: 'alice', field: '["city"]', value: 'NYC', confidence: 1, status: 'held', time: 2 },
+ * )
+ * ```
+ */
+export function compareMemoryClaimRow(
+	left: RowOf<typeof MEMORY_TABLES.claims>,
+	right: RowOf<typeof MEMORY_TABLES.claims>,
+): number {
+	return (
+		comparePrimitives(left.subject, right.subject) ||
+		comparePrimitives(left.field, right.field) ||
+		comparePrimitives(left.id, right.id)
+	)
 }

@@ -15,15 +15,9 @@ const GUIDE_SPEC = 'guides/memory.md'
 /** Maps package import specifiers to workspace source modules. */
 const MODULES = Object.freeze({ [PACKAGE_NAME]: 'src/core', '@src/core': 'src/core' })
 /**
- * Lists internal implementation classes deliberately omitted from the barrel as `computeSymbolKey` strings.
+ * Lists any declarations intentionally omitted from the barrel (must stay empty for `@orkestrel/memory`).
  */
-const INTERNAL: readonly string[] = Object.freeze([
-	'class MemoryStore',
-	'class MemoryArtifactManager',
-	'class MemoryClaimManager',
-	'class MemoryEdgeManager',
-	'class MemoryEpisodeManager',
-])
+const INTERNAL: readonly string[] = Object.freeze([])
 
 await new GuideCommand({
 	root: new URL('../', import.meta.url),
@@ -50,7 +44,15 @@ await new GuideCommand({
 		computeMemoryDigest,
 		createMemory,
 		encodeMemoryField,
+		isMemoryCommitInput,
+		isMemoryCommitResult,
+		isMemoryRevisionInput,
 		isMemorySnapshot,
+		MemoryArtifactManager,
+		MemoryClaimManager,
+		MemoryEdgeManager,
+		MemoryEpisodeManager,
+		MemoryStore,
 		parseMemoryField,
 		parseMemorySnapshot,
 		recallToSubject,
@@ -117,6 +119,15 @@ await new GuideCommand({
 
 			it('exposes no hidden module-scope declarations', () => {
 				expect(source.hidden().map(computeSymbolKey)).toEqual([])
+			})
+
+			it('documents a populated method group', () => {
+				expect(report.sections.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			})
+
+			it('keeps behavioral interfaces and implementing classes in parity', () => {
+				expect(report.methods.filter((finding) => finding.spec === entry.spec)).toEqual([])
+				expect(report.declarations.filter((finding) => finding.spec === entry.spec)).toEqual([])
 			})
 
 			describe.each(
@@ -250,8 +261,18 @@ await new GuideCommand({
 				hash: 'h1',
 				payload: { ok: true },
 			})
+			await memory.claims.supersede({
+				subject: 'alice',
+				field: 'age',
+				value: 31,
+				episode: episode.id,
+			})
+			await memory.commit({
+				episodes: [{ session: 's1', category: 'turn', payload: { text: 'Bob arrived' } }],
+				claims: [{ subject: 'bob', field: 'role', value: 'member' }],
+			})
 			const recall = await memory.recall({ subjects: ['alice'] })
-			expect(recallToSubject(recall, 'alice')).toEqual({ age: 30 })
+			expect(recallToSubject(recall, 'alice')).toEqual({ age: 31 })
 			expect(renderMemoryClaim(claim)).toBe('alice.age = 30')
 			expect(renderMemoryEdge(edge)).toBe('alice -[knows]-> bob')
 			expect(computeMemoryDigest({ b: 2, a: 1 })).toBe(computeMemoryDigest({ a: 1, b: 2 }))
@@ -259,14 +280,96 @@ await new GuideCommand({
 				'applicant',
 				'age',
 			])
+			expect(
+				isMemoryRevisionInput({ subject: 'alice', field: 'age', value: 32, episode: episode.id }),
+			).toBe(true)
+			expect(isMemoryCommitInput({ claims: [{ subject: 'alice', field: 'age', value: 32 }] })).toBe(
+				true,
+			)
+			expect(
+				isMemoryCommitResult({
+					episodes: [],
+					artifacts: [],
+					claims: [],
+					revisions: [],
+					edges: [],
+				}),
+			).toBe(true)
 			const snap = await memory.snapshot()
 			expect(isMemorySnapshot(snap)).toBe(true)
 			expect(parseMemorySnapshot(JSON.stringify(snap))).toEqual(snap)
+			await memory.forget('alice', { fields: ['age'] })
 			await memory.forget('alice')
 			await memory.restore(createMemoryDeepSnapshotFixture())
 			await memory.clear()
 			expect(artifact.version).toBe(1)
 			await memory.destroy()
+		})
+
+		it('runs the direct MemoryStore coordination fence end to end', async () => {
+			const store = new MemoryStore({ limit: 25 })
+			store.alive()
+			const stamp = store.now()
+			const pageLimit = store.bound(10)
+			const pageOffset = store.offset(0)
+			store.check()
+			const optionFault = store.refuse({ reason: 'invalid', path: 'limit', received: 0 })
+			const opOptions = store.options({ signal: new AbortController().signal })
+			const frozen = store.freeze({
+				stamp,
+				pageLimit,
+				pageOffset,
+				optionFaultCode: optionFault.code,
+			})
+			expect(Object.isFrozen(frozen)).toBe(true)
+			await store.transact(async (tx, defer) => {
+				const ep = await store.episode(
+					tx,
+					{ session: 's1', category: 'turn', payload: frozen },
+					opOptions,
+					defer,
+				)
+				await store.artifact(
+					tx,
+					{ category: 'recipe', name: 'direct', hash: 'h1', payload: { ok: true } },
+					opOptions,
+					defer,
+				)
+				await store.claim(
+					tx,
+					{ subject: 'alice', field: 'age', value: 30, episode: ep.id },
+					opOptions,
+					defer,
+				)
+				await store.supersede(
+					tx,
+					{ subject: 'alice', field: 'age', value: 31, episode: ep.id },
+					opOptions,
+					defer,
+				)
+				await store.edge(
+					tx,
+					{ source: 'alice', label: 'knows', target: 'bob', episode: ep.id },
+					opOptions,
+					defer,
+				)
+			})
+			const artifacts = new MemoryArtifactManager(store)
+			const claims = new MemoryClaimManager(store)
+			const edges = new MemoryEdgeManager(store)
+			const episodes = new MemoryEpisodeManager(store)
+			expect(await store.execute(async (db) => (await db.table('claims').records()).length)).toBe(2)
+			expect(await artifacts.artifacts()).toHaveLength(1)
+			expect(await claims.claims({ status: 'held' })).toHaveLength(1)
+			expect(await edges.edges()).toHaveLength(1)
+			expect(await episodes.episodes()).toHaveLength(1)
+			await store.seed(
+				{ artifacts: [], claims: [], edges: [], episodes: [], supports: [], grounds: [] },
+				opOptions,
+			)
+			await store.empty(opOptions)
+			expect(await store.execute(async (db) => (await db.table('claims').records()).length)).toBe(0)
+			await store.destroy(() => undefined)
 		})
 	})
 })

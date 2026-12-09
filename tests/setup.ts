@@ -2,7 +2,14 @@
 // builders loaded first by every Vitest project (`setupFiles[0]`).
 
 import type { FieldPath } from '@orkestrel/contract'
-import type { DriverInterface, StorageCall } from '@orkestrel/database'
+import type {
+	DriverInterface,
+	Key,
+	OperationOptions,
+	Row,
+	StorageCall,
+	TableSchema,
+} from '@orkestrel/database'
 import type { MatrixCase, StateScenario } from '@orkestrel/test'
 import type {
 	MemoryClaim,
@@ -13,14 +20,16 @@ import type {
 	MemorySnapshot,
 } from '@src/core'
 import type { CONTESTED_REFUSAL_REASONS } from '@orkestrel/interpret'
-import { isFunction, isObject, pickDefined } from '@orkestrel/contract'
-import { createInMemoryDriver, StorageRecorder } from '@orkestrel/database'
+import { isArray, isFunction, isObject, pickDefined } from '@orkestrel/contract'
+import { createDatabase, createInMemoryDriver, StorageRecorder } from '@orkestrel/database'
 import { collectContestedFields } from '@orkestrel/interpret'
 import {
 	createMemory,
 	DEFAULT_MEMORY_LIMIT,
 	isMemoryError,
 	isMemorySnapshot,
+	MEMORY_INDEXES,
+	MEMORY_TABLES,
 	parseMemorySnapshot,
 } from '@src/core'
 
@@ -47,38 +56,56 @@ export const MEMORY_PUBLIC_EXPORTS = Object.freeze([
 	'isMemoryArtifactInput',
 	'isMemoryClaim',
 	'isMemoryClaimInput',
+	'isMemoryRevisionInput',
 	'isMemoryEdge',
 	'isMemoryEdgeInput',
 	'isMemoryEpisode',
 	'isMemoryEpisodeInput',
 	'isMemorySupport',
 	'isMemoryGround',
+	'isMemoryCommitInput',
+	'isMemoryCommitResult',
 	'isMemoryRecall',
 	'isMemorySnapshot',
 	'parseMemoryField',
 	'parseMemorySnapshot',
+	'cloneMemoryArtifactInput',
+	'cloneMemoryClaimInput',
+	'cloneMemoryRevisionInput',
+	'cloneMemoryEdgeInput',
+	'cloneMemoryEpisodeInput',
+	'hydrateMemoryArtifact',
+	'hydrateMemoryClaim',
+	'hydrateMemoryEdge',
+	'hydrateMemoryEpisode',
+	'cloneMemorySnapshot',
+	'captureMemorySnapshot',
 	'computeMemoryDigest',
 	'encodeMemoryField',
 	'recallToSubject',
 	'renderMemoryClaim',
 	'renderMemoryEdge',
+	'normalizeMemoryField',
+	'splitMemoryField',
+	'hasStrictMemoryFieldPrefix',
+	'computeMemoryMaximumTimestamp',
+	'refuseMemoryClaimOverlap',
+	'matchesForgottenMemoryField',
+	'compareMemoryClaimRow',
 	'createMemory',
-	'Memory',
-] as const)
-
-/** Holds the internal classes deliberately kept out of `src/core/index.ts`. */
-export const MEMORY_INTERNAL_CLASSES = Object.freeze([
 	'MemoryStore',
 	'MemoryArtifactManager',
 	'MemoryClaimManager',
 	'MemoryEdgeManager',
 	'MemoryEpisodeManager',
+	'Memory',
 ] as const)
 
 /** Lists the ordered state catalog used in `tests/fixtures/matrices/claims.md`. */
 export const MEMORY_CLAIM_STATES = Object.freeze([
 	'absent',
 	'held',
+	'contested',
 	'superseded',
 	'retracted',
 ] as const)
@@ -87,6 +114,7 @@ export const MEMORY_CLAIM_STATES = Object.freeze([
 export const MEMORY_CLAIM_EVENTS = Object.freeze([
 	'addSame',
 	'addDifferent',
+	'supersede',
 	'retract',
 	'forget',
 ] as const)
@@ -459,12 +487,31 @@ export async function runMemoryDriverParityScenario(
 	)
 	const repeatClaimSameEp = await memory.claims.add({
 		subject: 'alice',
+		field: 'age',
+		value: 29,
+		confidence: 0.75,
+		episode: ep1.id,
+	})
+	assertMemoryCondition(
+		repeatClaimSameEp.id === c1.id && repeatClaimSameEp.confidence === 0.75,
+		'Expected canonical-equal held claim with existing episode to update confidence',
+	)
+	const contestedClaim = await memory.claims.add({
+		subject: 'alice',
 		field: ['age'],
 		value: { b: 2, a: 1 },
 		confidence: 0.7,
 		episode: ep1.id,
 	})
-	const repeatClaimRepeatEp = await memory.claims.add({
+	assertMemoryCondition(
+		contestedClaim.status === 'contested' && contestedClaim.predecessor === c1.id,
+		'Expected differing claim value to enter as contested challenger preserving c1',
+	)
+	assertMemoryCondition(
+		(await memory.claims.claim(c1.id))?.status === 'held',
+		'Expected held incumbent c1 to remain held alongside contested challenger',
+	)
+	const repeatContested = await memory.claims.add({
 		subject: 'alice',
 		field: 'age',
 		value: { a: 1, b: 2 },
@@ -472,37 +519,29 @@ export async function runMemoryDriverParityScenario(
 		episode: ep1.id,
 	})
 	assertMemoryCondition(
-		repeatClaimRepeatEp.id === repeatClaimSameEp.id && repeatClaimRepeatEp.confidence === 0.85,
-		'Expected duplicate-episode idempotent claim add to update confidence without conflict',
-	)
-	const ageRec = await memory.claims.add({
-		subject: 'alice',
-		field: 'age',
-		value: 29,
-		confidence: 0.9,
-		episode: ep2.id,
-	})
-	assertMemoryCondition(
-		ageRec.predecessor === repeatClaimSameEp.id,
-		'Expected canonical age predecessor',
+		repeatContested.id === contestedClaim.id && repeatContested.confidence === 0.85,
+		'Expected canonical-equal repeat on contested claim to corroborate without duplicating',
 	)
 
-	const c2 = await memory.claims.add({
+	const c2 = await memory.claims.supersede({
 		subject: 'alice',
 		field: 'age',
 		value: 30,
 		episode: ep2.id,
 	})
-	assertMemoryCondition(c2.predecessor === ageRec.id, 'Expected c2 predecessor to equal ageRec')
+	assertMemoryCondition(
+		c2.status === 'held' && c2.predecessor === c1.id,
+		'Expected c2 status held and predecessor to equal held incumbent c1',
+	)
 	const priorClaim = await memory.claims.claim(c1.id)
 	assertMemoryCondition(
 		priorClaim?.status === 'superseded' && typeof priorClaim.retired === 'number',
 		'Expected superseded c1 with retired timestamp',
 	)
-	const retractedAge = await memory.claims.claim(ageRec.id)
+	const priorContested = await memory.claims.claim(contestedClaim.id)
 	assertMemoryCondition(
-		retractedAge?.status === 'superseded',
-		'Expected ageRec superseded cleanly by c2',
+		priorContested?.status === 'superseded' && typeof priorContested.retired === 'number',
+		'Expected contested challenger superseded cleanly by c2',
 	)
 
 	const cNested = await memory.claims.add({
@@ -603,8 +642,10 @@ export async function runMemoryDriverParityScenario(
 	assertMemoryCondition(
 		JSON.stringify(recall.subjects) === '["alice"]' &&
 			recall.claims[0]?.id === c2.id &&
+			recall.contested.length === 0 &&
+			recall.partial.length === 0 &&
 			recall.edges[0]?.id === reactivated.id,
-		'Expected deduplicated recall with held claim and reactivated edge',
+		'Expected deduplicated recall with held claim, empty contested/partial, and reactivated edge',
 	)
 	assertMemoryDeeplyFrozen(recall)
 
@@ -743,6 +784,7 @@ export async function runMemoryRollbackCheck(): Promise<boolean> {
 		'Expected empty tables after pre-write rollbacks',
 	)
 
+	const seedEpisode = await memory.episodes.add({ session: 's1', category: 'turn', payload: {} })
 	const seedClaim = await memory.claims.add({ subject: 'alice', field: 'age', value: 29 })
 	const seedEdge = await memory.edges.add({ source: 'alice', label: 'knows', target: 'bob' })
 	emitted.length = 0
@@ -753,7 +795,12 @@ export async function runMemoryRollbackCheck(): Promise<boolean> {
 	fault.armed = true
 	fault.remaining = 2
 	try {
-		await memory.claims.add({ subject: 'alice', field: 'age', value: 30 })
+		await memory.claims.supersede({
+			subject: 'alice',
+			field: 'age',
+			value: 30,
+			episode: seedEpisode.id,
+		})
 	} catch {
 		outcome.supersessionFailed = true
 	}
@@ -803,39 +850,38 @@ export async function runMemoryRollbackCheck(): Promise<boolean> {
 	return true
 }
 
-/** Verifies artifact lineage cycle detection and hard 256-hop overflow limit through valid snapshot seeding. */
+/** Verifies artifact lineage cycle detection and hard 256-hop overflow limit using pre-seeded and snapshot drivers. */
 export async function runMemoryLongLineageCheck(): Promise<boolean> {
-	const cyclicMemory = createMemory({
-		snapshot: {
-			artifacts: [
-				{
-					id: '["doc","cycle",1]',
-					category: 'doc',
-					name: 'cycle',
-					version: 1,
-					hash: 'h1',
-					parent: '["doc","cycle",2]',
-					payload: {},
-					time: 1,
-				},
-				{
-					id: '["doc","cycle",2]',
-					category: 'doc',
-					name: 'cycle',
-					version: 2,
-					hash: 'h2',
-					parent: '["doc","cycle",1]',
-					payload: {},
-					time: 2,
-				},
-			],
-			claims: [],
-			edges: [],
-			episodes: [],
-			supports: [],
-			grounds: [],
-		},
+	const cyclicDriver = createInMemoryDriver()
+	const cyclicDb = createDatabase({
+		driver: cyclicDriver,
+		tables: MEMORY_TABLES,
+		indexes: MEMORY_INDEXES,
 	})
+	await cyclicDb.table('artifacts').add([
+		{
+			id: '["doc","cycle",1]',
+			category: 'doc',
+			name: 'cycle',
+			version: 1,
+			hash: 'h1',
+			parent: '["doc","cycle",2]',
+			payload: {},
+			time: 1,
+		},
+		{
+			id: '["doc","cycle",2]',
+			category: 'doc',
+			name: 'cycle',
+			version: 2,
+			hash: 'h2',
+			parent: '["doc","cycle",1]',
+			payload: {},
+			time: 2,
+		},
+	])
+	await cyclicDb.close()
+	const cyclicMemory = createMemory({ driver: cyclicDriver })
 	const cycle = await cyclicMemory.artifacts.lineage({ category: 'doc', name: 'cycle', version: 2 })
 	assertMemoryCondition(
 		JSON.stringify(cycle.map((entry) => entry.version)) === '[2,1]',
@@ -895,6 +941,7 @@ async function driveSingleClaimEvent(
 	event: (typeof MEMORY_CLAIM_EVENTS)[number],
 	initialId: string | undefined,
 	priorRetired: number | undefined,
+	episodeId: string,
 ): Promise<{ readonly to: string; readonly outcome: string }> {
 	if (from === 'held' && initialId !== undefined) {
 		if (event === 'addSame') {
@@ -902,7 +949,52 @@ async function driveSingleClaimEvent(
 			return { to: (await memory.claims.claim(initialId))?.status ?? 'absent', outcome: 'noop' }
 		}
 		if (event === 'addDifferent') {
+			const created = await memory.claims.add({ subject: 'alice', field: 'age', value: 30 })
+			assertMemoryCondition(
+				(await memory.claims.claim(initialId))?.status === 'held',
+				'Expected held incumbent to remain held when differing value enters',
+			)
+			return { to: created.status, outcome: 'contested' }
+		}
+		if (event === 'supersede') {
+			await memory.claims.supersede({
+				subject: 'alice',
+				field: 'age',
+				value: 32,
+				episode: episodeId,
+			})
+			return { to: (await memory.claims.claim(initialId))?.status ?? 'absent', outcome: 'replaced' }
+		}
+		if (event === 'retract') {
+			await memory.claims.retract(initialId)
+			return {
+				to: (await memory.claims.claim(initialId))?.status ?? 'absent',
+				outcome: 'retracted',
+			}
+		}
+		await memory.forget('alice')
+		return { to: (await memory.claims.claim(initialId))?.status ?? 'absent', outcome: 'retracted' }
+	}
+	if (from === 'contested' && initialId !== undefined) {
+		if (event === 'addSame') {
 			await memory.claims.add({ subject: 'alice', field: 'age', value: 30 })
+			return { to: (await memory.claims.claim(initialId))?.status ?? 'absent', outcome: 'noop' }
+		}
+		if (event === 'addDifferent') {
+			const created = await memory.claims.add({ subject: 'alice', field: 'age', value: 31 })
+			assertMemoryCondition(
+				(await memory.claims.claim(initialId))?.status === 'contested',
+				'Expected contested claim to stay contested when another challenger enters',
+			)
+			return { to: created.status, outcome: 'contested' }
+		}
+		if (event === 'supersede') {
+			await memory.claims.supersede({
+				subject: 'alice',
+				field: 'age',
+				value: 32,
+				episode: episodeId,
+			})
 			return { to: (await memory.claims.claim(initialId))?.status ?? 'absent', outcome: 'replaced' }
 		}
 		if (event === 'retract') {
@@ -919,6 +1011,19 @@ async function driveSingleClaimEvent(
 		if (event === 'addSame' || event === 'addDifferent') {
 			const created = await memory.claims.add({ subject: 'alice', field: 'age', value: 29 })
 			return { to: created.status, outcome: 'created' }
+		}
+		if (event === 'supersede') {
+			await expectMemoryErrorCode(
+				() =>
+					memory.claims.supersede({
+						subject: 'alice',
+						field: 'age',
+						value: 32,
+						episode: episodeId,
+					}),
+				'MISSING',
+			)
+			return { to: 'absent', outcome: 'refused' }
 		}
 		if (event === 'retract') {
 			await memory.claims.retract('missing-id')
@@ -942,6 +1047,15 @@ async function driveSingleClaimEvent(
 		)
 		return { to: stored?.status ?? 'absent', outcome: createdNew ? 'created' : 'noop' }
 	}
+	if (event === 'supersede') {
+		await expectMemoryErrorCode(
+			() =>
+				memory.claims.supersede({ subject: 'alice', field: 'age', value: 32, episode: episodeId }),
+			'MISSING',
+		)
+		const stored = await memory.claims.claim(initialId)
+		return { to: stored?.status ?? 'absent', outcome: 'refused' }
+	}
 	if (event === 'retract') {
 		const changed = await memory.claims.retract(initialId)
 		const stored = await memory.claims.claim(initialId)
@@ -958,6 +1072,33 @@ async function driveSingleClaimEvent(
 	}
 }
 
+async function setupClaimMatrixState(
+	memory: MemoryInterface,
+	from: (typeof MEMORY_CLAIM_STATES)[number],
+	episodeId: string,
+): Promise<string | undefined> {
+	if (from === 'absent') return undefined
+	const held = await memory.claims.add({ subject: 'alice', field: 'age', value: 29 })
+	if (from === 'contested') {
+		const challenger = await memory.claims.add({ subject: 'alice', field: 'age', value: 30 })
+		return challenger.id
+	}
+	if (from === 'superseded') {
+		const successor = await memory.claims.supersede({
+			subject: 'alice',
+			field: 'age',
+			value: 30,
+			episode: episodeId,
+		})
+		await memory.claims.retract(successor.id)
+		return held.id
+	}
+	if (from === 'retracted') {
+		await memory.claims.retract(held.id)
+	}
+	return held.id
+}
+
 /** Evaluates every `(from, event)` case in `claims.md` against real `MemoryClaimManager` and `Memory.forget`. */
 export async function buildMemoryClaimsMatrixCases(): Promise<readonly MatrixCase[]> {
 	const cases: MatrixCase[] = []
@@ -968,29 +1109,16 @@ export async function buildMemoryClaimsMatrixCases(): Promise<readonly MatrixCas
 				claims: {
 					on: {
 						add: (id) => events.push(`add:${id}`),
+						corroborate: (id) => events.push(`corroborate:${id}`),
+						contest: (id, inc) => events.push(`contest:${id}:${inc}`),
 						supersede: (id, pred) => events.push(`supersede:${id}:${pred}`),
 						retract: (id) => events.push(`retract:${id}`),
 					},
 				},
 			})
 			try {
-				const initialId =
-					from === 'absent'
-						? undefined
-						: (
-								await memory.claims.add({
-									subject: 'alice',
-									field: 'age',
-									value: 29,
-								})
-							).id
-				if (from === 'superseded' && initialId !== undefined) {
-					const successor = await memory.claims.add({ subject: 'alice', field: 'age', value: 30 })
-					await memory.claims.retract(successor.id)
-				}
-				if (from === 'retracted' && initialId !== undefined) {
-					await memory.claims.retract(initialId)
-				}
+				const ep = await memory.episodes.add({ session: 's1', category: 'matrix', payload: {} })
+				const initialId = await setupClaimMatrixState(memory, from, ep.id)
 				const priorRetired =
 					initialId === undefined ? undefined : (await memory.claims.claim(initialId))?.retired
 				events.length = 0
@@ -1001,14 +1129,17 @@ export async function buildMemoryClaimsMatrixCases(): Promise<readonly MatrixCas
 					event,
 					initialId,
 					priorRetired,
+					ep.id,
 				)
 				const observedEmitted = events.some((entry) => entry.startsWith('supersede:'))
 					? 'addSupersede'
-					: events.some((entry) => entry.startsWith('add:'))
-						? 'add'
-						: events.some((entry) => entry.startsWith('retract:'))
-							? 'retract'
-							: 'absent'
+					: events.some((entry) => entry.startsWith('contest:'))
+						? 'addContest'
+						: events.some((entry) => entry.startsWith('add:'))
+							? 'add'
+							: events.some((entry) => entry.startsWith('retract:'))
+								? 'retract'
+								: 'absent'
 				cases.push({
 					label: `${from} -> ${event}`,
 					subject: { from, event },
@@ -1222,10 +1353,12 @@ export async function buildMemoryRecallMatrixCases(): Promise<readonly MatrixCas
 				const memory = createMemory({ driver: recorder.driver })
 				try {
 					if (subjects !== 'empty') {
-						const count = overflow === 'exceeded' ? (bound === 'default' ? 52 : 6) : 2
+						const count = overflow === 'exceeded' ? (bound === 'default' ? 51 : 5) : 2
 						for (let i = 0; i < count; i += 1) {
-							const subj = subjects === 'multiple' && i % 2 === 1 ? 'bob' : 'alice'
-							await memory.claims.add({ subject: subj, field: `f${i}`, value: i })
+							await memory.claims.add({ subject: 'alice', field: `f${i}`, value: i })
+						}
+						if (subjects === 'multiple') {
+							await memory.claims.add({ subject: 'bob', field: 'f0', value: 0 })
 						}
 					}
 					const subjectList =
@@ -1235,12 +1368,13 @@ export async function buildMemoryRecallMatrixCases(): Promise<readonly MatrixCas
 						measureRecallOutcome(memory, subjectList, limit),
 					)
 					const dataCalls = countMemoryDataCalls(measured.calls)
+					const maxReads = subjectList.length * 4
 					const reads =
 						dataCalls === 0
 							? measured.value.ok
 								? 'zero'
 								: 'blocked'
-							: dataCalls <= 3
+							: dataCalls <= maxReads
 								? 'bounded'
 								: 'unbounded'
 					const code = measured.value.ok ? 'absent' : measured.value.code
@@ -1629,4 +1763,119 @@ export async function buildMemoryContractionMatrixCases(): Promise<readonly Matr
 		}
 	}
 	return cases
+}
+
+class MemoryFailingInsertDriver implements DriverInterface {
+	readonly #inner: DriverInterface
+	readonly #failTable: string
+	readonly #failWhen: () => boolean
+	readonly #buildError: () => Error
+
+	constructor(
+		inner: DriverInterface,
+		failTable: string,
+		failWhen: () => boolean,
+		buildError: () => Error,
+	) {
+		this.#inner = inner
+		this.#failTable = failTable
+		this.#failWhen = failWhen
+		this.#buildError = buildError
+	}
+
+	open(schema: readonly TableSchema[]): Promise<void> {
+		return this.#inner.open(schema)
+	}
+
+	close(): Promise<void> {
+		return this.#inner.close()
+	}
+
+	read(table: string, key: Key): Promise<Row | undefined>
+	read(table: string, keys: readonly Key[]): Promise<ReadonlyArray<Row | undefined>>
+	read(
+		table: string,
+		keys: Key | readonly Key[],
+	): Promise<Row | undefined> | Promise<ReadonlyArray<Row | undefined>> {
+		return isArray(keys) ? this.#inner.read(table, keys) : this.#inner.read(table, keys)
+	}
+
+	write(
+		table: string,
+		keys: readonly Key[],
+		rows: readonly Row[],
+		options?: OperationOptions,
+	): Promise<void>
+	write(table: string, key: Key, row: Row, options?: OperationOptions): Promise<void>
+	write(
+		table: string,
+		keys: Key | readonly Key[],
+		rows: Row | readonly Row[],
+		options?: OperationOptions,
+	): Promise<void> {
+		return isArray(keys) && isArray(rows)
+			? this.#inner.write(table, keys, rows, options)
+			: !isArray(keys) && !isArray(rows)
+				? this.#inner.write(table, keys, rows, options)
+				: Promise.reject(new Error('Invalid write overload'))
+	}
+
+	insert(
+		table: string,
+		keys: readonly Key[],
+		rows: readonly Row[],
+		options?: OperationOptions,
+	): Promise<void>
+	insert(table: string, key: Key, row: Row, options?: OperationOptions): Promise<void>
+	insert(
+		table: string,
+		keys: Key | readonly Key[],
+		rows: Row | readonly Row[],
+		options?: OperationOptions,
+	): Promise<void> {
+		if (table === this.#failTable && this.#failWhen()) return Promise.reject(this.#buildError())
+		return isArray(keys) && isArray(rows)
+			? this.#inner.insert(table, keys, rows, options)
+			: !isArray(keys) && !isArray(rows)
+				? this.#inner.insert(table, keys, rows, options)
+				: Promise.reject(new Error('Invalid insert overload'))
+	}
+
+	delete(table: string, key: Key, options?: OperationOptions): Promise<boolean>
+	delete(
+		table: string,
+		keys: readonly Key[],
+		options?: OperationOptions,
+	): Promise<readonly boolean[]>
+	delete(
+		table: string,
+		keys: Key | readonly Key[],
+		options?: OperationOptions,
+	): Promise<boolean> | Promise<readonly boolean[]> {
+		return isArray(keys)
+			? this.#inner.delete(table, keys, options)
+			: this.#inner.delete(table, keys, options)
+	}
+
+	keys(table: string): Promise<readonly Key[]> {
+		return this.#inner.keys(table)
+	}
+
+	scan(table: string): AsyncIterable<Row> {
+		return this.#inner.scan(table)
+	}
+
+	clear(table: string): Promise<void> {
+		return this.#inner.clear(table)
+	}
+}
+
+/** Wraps an inner driver so inserts on `failTable` reject while `failWhen()` returns true. */
+export function createMemoryFailingInsertDriver(
+	inner: DriverInterface,
+	failTable: string,
+	failWhen: () => boolean,
+	buildError: () => Error,
+): DriverInterface {
+	return new MemoryFailingInsertDriver(inner, failTable, failWhen, buildError)
 }

@@ -1,4 +1,5 @@
-import { createMemory, recallToSubject } from '@src/core'
+import { createInMemoryDriver } from '@orkestrel/database'
+import { createMemory, isMemorySnapshot, recallToSubject } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	assertMemoryDeeplyFrozen,
@@ -17,23 +18,52 @@ describe('memory facade', () => {
 		assertMemoryDeeplyFrozen(recall)
 
 		const emptyRecall = await memory.recall({ subjects: [] })
-		expect(emptyRecall).toEqual({ subjects: [], claims: [], edges: [], truncated: false })
+		expect(emptyRecall).toEqual({
+			subjects: [],
+			claims: [],
+			contested: [],
+			edges: [],
+			partial: [],
+			truncated: false,
+		})
 		assertMemoryDeeplyFrozen(emptyRecall)
 		await memory.destroy()
 	})
 
-	it('marks truncated when held claims or incident edges exceed query limit', async () => {
+	it('marks partial subjects and truncated when held claims, contested claims, or edges exceed limit without starving other subjects', async () => {
 		const memory = createMemory()
 		await memory.claims.add({ subject: 'alice', field: 'a', value: 1 })
 		await memory.claims.add({ subject: 'alice', field: 'b', value: 2 })
 		await memory.claims.add({ subject: 'alice', field: 'c', value: 3 })
-		const capped = await memory.recall({ subjects: ['alice'], limit: 2 })
-		expect(capped.claims).toHaveLength(2)
+		await memory.claims.add({ subject: 'bob', field: 'role', value: 'admin' })
+		const capped = await memory.recall({ subjects: ['alice', 'bob'], limit: 2 })
+		expect(capped.claims.filter((claim) => claim.subject === 'alice')).toHaveLength(2)
+		expect(capped.claims.filter((claim) => claim.subject === 'bob')).toHaveLength(1)
+		expect(capped.partial).toEqual(['alice'])
 		expect(capped.truncated).toBe(true)
+
+		await memory.claims.add({ subject: 'carol', field: 'tier', value: 'v1' })
+		await memory.claims.add({ subject: 'carol', field: 'tier', value: 'v2' })
+		await memory.claims.add({ subject: 'carol', field: 'tier', value: 'v3' })
+		await memory.claims.add({ subject: 'carol', field: 'tier', value: 'v4' })
+		const contestedOverflow = await memory.recall({ subjects: ['carol', 'bob'], limit: 2 })
+		expect(contestedOverflow.contested.filter((claim) => claim.subject === 'carol')).toHaveLength(2)
+		expect(contestedOverflow.partial).toEqual(['carol'])
+		expect(contestedOverflow.truncated).toBe(true)
+		expect(recallToSubject(contestedOverflow, 'bob')).toEqual({ role: 'admin' })
+		await expectMemoryErrorCode(() => recallToSubject(contestedOverflow, 'carol'), 'LIMIT')
+
+		await memory.edges.add({ source: 'dave', label: 'l1', target: 'x' })
+		await memory.edges.add({ source: 'dave', label: 'l2', target: 'y' })
+		await memory.edges.add({ source: 'dave', label: 'l3', target: 'z' })
+		const edgeOverflow = await memory.recall({ subjects: ['dave'], limit: 2 })
+		expect(edgeOverflow.edges).toHaveLength(2)
+		expect(edgeOverflow.partial).toEqual([])
+		expect(edgeOverflow.truncated).toBe(true)
 		await memory.destroy()
 	})
 
-	it('forgets all held claims and incident edges for a subject while keeping history, episodes, and artifacts', async () => {
+	it('forgets full subjects or scoped field subtrees while keeping history, episodes, and artifacts', async () => {
 		const retractedClaims: string[] = []
 		const retractedEdges: string[] = []
 		const memory = createMemory({
@@ -41,13 +71,31 @@ describe('memory facade', () => {
 			claims: { on: { retract: (id) => retractedClaims.push(id) } },
 			edges: { on: { retract: (id) => retractedEdges.push(id) } },
 		})
+		await memory.forget('alice', { fields: [] })
+		expect(retractedClaims).toEqual([])
+		expect(retractedEdges).toEqual([])
+
+		await memory.claims.add({ subject: 'alice', field: 'age', value: 31 })
+		await memory.claims.add({ subject: 'alice', field: ['address', 'zip'], value: '02101' })
+		await memory.claims.add({ subject: 'alice', field: 'nickname', value: 'Ali' })
+		await memory.forget('alice', { fields: ['age', ['address']] })
+		expect(retractedClaims).toHaveLength(3)
+		expect(retractedEdges).toEqual([])
+		const afterScoped = await memory.recall({ subjects: ['alice'] })
+		expect(afterScoped.claims.map((claim) => claim.field)).toEqual(['nickname'])
+		expect(afterScoped.contested).toEqual([])
+		expect(afterScoped.edges.map((edge) => edge.id)).toEqual(['["alice","knows","bob"]'])
+
+		retractedClaims.length = 0
 		await memory.forget('alice')
-		expect(retractedClaims).toEqual(['claim-2'])
+		expect(retractedClaims).toHaveLength(1)
 		expect(retractedEdges).toEqual(['["alice","knows","bob"]'])
 		expect(await memory.recall({ subjects: ['alice'] })).toEqual({
 			subjects: ['alice'],
 			claims: [],
+			contested: [],
 			edges: [],
+			partial: [],
 			truncated: false,
 		})
 		expect((await memory.claims.claim('claim-2'))?.status).toBe('retracted')
@@ -120,28 +168,313 @@ describe('memory facade', () => {
 		expect((await proxiedSeeded.recall({ subjects: ['alice'] })).claims).toHaveLength(1)
 		await proxiedSeeded.destroy()
 
+		// O-1 round-trip: removing a parent artifact preserves snapshot restore compatibility.
+		const parented = createMemory()
+		const artV1 = await parented.artifacts.add({
+			category: 'recipe',
+			name: 'chain',
+			hash: 'h1',
+			payload: { step: 1 },
+		})
+		await parented.artifacts.add({
+			category: 'recipe',
+			name: 'chain',
+			hash: 'h2',
+			parent: artV1.id,
+			payload: { step: 2 },
+		})
+		expect(await parented.artifacts.remove({ category: 'recipe', name: 'chain', version: 1 })).toBe(
+			true,
+		)
+		const removedParentSnap = await parented.snapshot()
+		expect(isMemorySnapshot(removedParentSnap)).toBe(true)
+		const restoredParented = createMemory()
+		await restoredParented.restore(removedParentSnap)
+		expect(
+			await restoredParented.artifacts.lineage({ category: 'recipe', name: 'chain', version: 2 }),
+		).toHaveLength(1)
+		await parented.destroy()
+		await restoredParented.destroy()
+
+		// R1-M5: removing a parent then re-adding the deleted name refuses cyclic parent links.
+		const cyclicCheck = createMemory()
+		const cycX1 = await cyclicCheck.artifacts.add({
+			category: 'c',
+			name: 'x',
+			hash: 'h1',
+			payload: {},
+		})
+		const cycY1 = await cyclicCheck.artifacts.add({
+			category: 'c',
+			name: 'y',
+			hash: 'h1',
+			parent: cycX1.id,
+			payload: {},
+		})
+		expect(await cyclicCheck.artifacts.remove({ category: 'c', name: 'x' })).toBe(true)
+		await expectMemoryErrorCode(
+			() =>
+				cyclicCheck.artifacts.add({
+					category: 'c',
+					name: 'x',
+					hash: 'h2',
+					parent: cycY1.id,
+					payload: {},
+				}),
+			'VALUE',
+		)
+		const cycSnap = await cyclicCheck.snapshot()
+		expect(isMemorySnapshot(cycSnap)).toBe(true)
+		const cycRestored = createMemory()
+		await cycRestored.restore(cycSnap)
+		await cyclicCheck.destroy()
+		await cycRestored.destroy()
+
+		const chainCycle = createMemory()
+		const chA = await chainCycle.artifacts.add({
+			category: 'c',
+			name: 'a',
+			hash: 'h1',
+			payload: {},
+		})
+		const chB = await chainCycle.artifacts.add({
+			category: 'c',
+			name: 'b',
+			hash: 'h1',
+			parent: chA.id,
+			payload: {},
+		})
+		const chD = await chainCycle.artifacts.add({
+			category: 'c',
+			name: 'd',
+			hash: 'h1',
+			parent: chB.id,
+			payload: {},
+		})
+		expect(await chainCycle.artifacts.remove({ category: 'c', name: 'a' })).toBe(true)
+		await expectMemoryErrorCode(
+			() =>
+				chainCycle.artifacts.add({
+					category: 'c',
+					name: 'a',
+					hash: 'h2',
+					parent: chD.id,
+					payload: {},
+				}),
+			'VALUE',
+		)
+		await chainCycle.destroy()
+
+		// OF-2: stateful flipping & descriptor-trapped proxies are captured once or rejected with SNAPSHOT.
+		const restoreFlips = { reads: 0 }
+		const flippingRestoreProxy = new Proxy(fixture, {
+			getOwnPropertyDescriptor(target, key) {
+				if (key !== 'claims') return Reflect.getOwnPropertyDescriptor(target, key)
+				restoreFlips.reads += 1
+				return {
+					value: restoreFlips.reads === 1 ? target.claims : [{ bad: true }],
+					enumerable: true,
+					writable: true,
+					configurable: true,
+				}
+			},
+		})
+		await memory.clear()
+		await memory.restore(flippingRestoreProxy)
+		expect(restoreFlips.reads).toBe(1)
+		expect((await memory.recall({ subjects: ['alice'] })).claims).toHaveLength(1)
+
+		const initFlips = { reads: 0 }
+		const flippingInitProxy = new Proxy(fixture, {
+			getOwnPropertyDescriptor(target, key) {
+				if (key !== 'claims') return Reflect.getOwnPropertyDescriptor(target, key)
+				initFlips.reads += 1
+				return {
+					value: initFlips.reads === 1 ? target.claims : [{ bad: true }],
+					enumerable: true,
+					writable: true,
+					configurable: true,
+				}
+			},
+		})
+		const initFlipMemory = createMemory({ snapshot: flippingInitProxy })
+		expect((await initFlipMemory.recall({ subjects: ['alice'] })).claims).toHaveLength(1)
+		expect(initFlips.reads).toBe(1)
+		await initFlipMemory.destroy()
+
+		const badGetterSnap = { ...fixture }
+		Object.defineProperty(badGetterSnap, 'claims', {
+			enumerable: true,
+			get() {
+				return fixture.claims
+			},
+		})
+		await expectMemoryErrorCode(
+			() => Reflect.apply(memory.restore, memory, [badGetterSnap]),
+			'SNAPSHOT',
+		)
+		const badThrowProxy = new Proxy(fixture, {
+			getOwnPropertyDescriptor() {
+				throw new TypeError('hostile trap')
+			},
+		})
+		await expectMemoryErrorCode(
+			() => Reflect.apply(memory.restore, memory, [badThrowProxy]),
+			'SNAPSHOT',
+		)
+
 		await memory.claims.add({
 			subject: 'alice',
 			field: 'profile',
 			value: { name: 'Alice' },
 		})
+		await expectMemoryErrorCode(
+			() =>
+				memory.claims.add({
+					subject: 'alice',
+					field: ['profile', 'age'],
+					value: 30,
+				}),
+			'VALUE',
+		)
 		await memory.claims.add({
 			subject: 'alice',
-			field: ['profile', 'age'],
-			value: 30,
+			field: ['address', 'city'],
+			value: 'Boston',
 		})
-		const nestedRecall = await memory.recall({ subjects: ['alice'] })
-		expect(recallToSubject(nestedRecall, 'alice')).toEqual({
+		await expectMemoryErrorCode(
+			() =>
+				memory.claims.add({
+					subject: 'alice',
+					field: 'address',
+					value: { city: 'Boston' },
+				}),
+			'VALUE',
+		)
+		await memory.claims.add({
+			subject: 'alice',
+			field: ['contact', 'email'],
+			value: 'a@example.com',
+		})
+		await memory.claims.add({
+			subject: 'alice',
+			field: ['contact', 'phone'],
+			value: '555-0100',
+		})
+		const siblingRecall = await memory.recall({ subjects: ['alice'] })
+		expect(recallToSubject(siblingRecall, 'alice')).toEqual({
 			age: 30,
-			profile: { name: 'Alice', age: 30 },
+			profile: { name: 'Alice' },
+			address: { city: 'Boston' },
+			contact: { email: 'a@example.com', phone: '555-0100' },
 		})
 
 		await memory.destroy()
 		await memory.destroy()
 		await expectMemoryErrorCode(() => memory.recall({ subjects: ['alice'] }), 'DESTROYED')
 		await expectMemoryErrorCode(() => memory.forget('alice'), 'DESTROYED')
+		await expectMemoryErrorCode(() => memory.commit({}), 'DESTROYED')
 		await expectMemoryErrorCode(() => memory.snapshot(), 'DESTROYED')
 		await expectMemoryErrorCode(() => memory.restore(fixture), 'DESTROYED')
 		await expectMemoryErrorCode(() => memory.clear(), 'DESTROYED')
+	})
+
+	it('commits batches atomically, supports intra-batch episode references, and rolls back on failure', async () => {
+		const emitted: string[] = []
+		const memory = createMemory({
+			episodes: { on: { add: (id) => emitted.push(`ep:${id}`) } },
+			artifacts: { on: { add: (id) => emitted.push(`art:${id}`) } },
+			claims: {
+				on: {
+					add: (id) => emitted.push(`claim:add:${id}`),
+					supersede: (id, pred) => emitted.push(`claim:sup:${id}:${pred}`),
+				},
+			},
+			edges: { on: { add: (id) => emitted.push(`edge:${id}`) } },
+		})
+		const initial = await memory.commit({
+			episodes: [{ id: 'ep-batch-1', session: 's1', category: 'intake', payload: { turn: 1 } }],
+			artifacts: [{ category: 'recipe', name: 'plan', hash: 'h1', payload: { step: 1 } }],
+			claims: [{ subject: 'alice', field: 'age', value: 29, episode: 'ep-batch-1' }],
+			edges: [{ source: 'alice', label: 'knows', target: 'bob', episode: 'ep-batch-1' }],
+		})
+		expect(initial.episodes.map((entry) => entry.id)).toEqual(['ep-batch-1'])
+		expect(initial.artifacts).toHaveLength(1)
+		expect(initial.claims).toHaveLength(1)
+		expect(initial.revisions).toEqual([])
+		expect(initial.edges).toHaveLength(1)
+		expect(emitted).toHaveLength(4)
+
+		emitted.length = 0
+		const revised = await memory.commit({
+			episodes: [{ id: 'ep-batch-2', session: 's1', category: 'intake', payload: { turn: 2 } }],
+			revisions: [{ subject: 'alice', field: 'age', value: 30, episode: 'ep-batch-2' }],
+		})
+		expect(revised.revisions[0]?.status).toBe('held')
+		expect(revised.revisions[0]?.predecessor).toBe(initial.claims[0]?.id)
+
+		emitted.length = 0
+		await expectMemoryErrorCode(
+			() =>
+				memory.commit({
+					episodes: [{ id: 'ep-batch-3', session: 's1', category: 'intake', payload: {} }],
+					claims: [{ subject: 'bob', field: 'role', value: 'user', episode: 'ep-batch-3' }],
+					edges: [{ source: 'bob', label: 'knows', target: 'carol', episode: 'missing-ep' }],
+				}),
+			'MISSING',
+		)
+		await expectMemoryErrorCode(
+			() =>
+				memory.commit({
+					episodes: [{ id: 'ep-batch-1', session: 's1', category: 'intake', payload: {} }],
+				}),
+			'VALUE',
+		)
+		expect(emitted).toEqual([])
+		expect(await memory.episodes.episode('ep-batch-3')).toBeUndefined()
+		expect((await memory.recall({ subjects: ['bob'] })).claims).toEqual([])
+		await memory.destroy()
+	})
+
+	it('refuses non-empty constructor snapshot hydration cleanly and clones inputs synchronously before queuing', async () => {
+		const fixture = createMemoryDeepSnapshotFixture()
+		const sharedDriver = createInMemoryDriver()
+		const first = createMemory({ driver: sharedDriver, snapshot: fixture })
+		expect((await first.recall({ subjects: ['alice'] })).claims).toHaveLength(1)
+		await first.destroy()
+
+		const secondSnapshot: typeof fixture = {
+			...fixture,
+			claims: [
+				{
+					id: 'claim-other',
+					subject: 'bob',
+					field: 'role',
+					value: 'guest',
+					confidence: 1,
+					status: 'held',
+					time: 300,
+				},
+			],
+			supports: [],
+		}
+		const blocked = createMemory({ driver: sharedDriver, snapshot: secondSnapshot })
+		await expectMemoryErrorCode(() => blocked.recall({ subjects: ['alice'] }), 'SNAPSHOT')
+		await blocked.clear()
+		expect((await blocked.recall({ subjects: ['alice'] })).claims).toEqual([])
+
+		const mutableField = ['profile', 'meta']
+		const mutableValue = { note: 'initial' }
+		const pendingClaim = blocked.claims.add({
+			subject: 'alice',
+			field: mutableField,
+			value: mutableValue,
+		})
+		mutableField.push('mutated')
+		mutableValue.note = 'mutated'
+		const committedClaim = await pendingClaim
+		expect(committedClaim.field).toEqual(['profile', 'meta'])
+		expect(committedClaim.value).toEqual({ note: 'initial' })
+		await blocked.destroy()
 	})
 })

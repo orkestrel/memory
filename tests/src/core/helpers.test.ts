@@ -1,10 +1,17 @@
 import { isRecord } from '@orkestrel/contract'
 import {
+	compareMemoryClaimRow,
 	computeMemoryDigest,
+	computeMemoryMaximumTimestamp,
 	encodeMemoryField,
+	hasStrictMemoryFieldPrefix,
+	matchesForgottenMemoryField,
+	normalizeMemoryField,
 	recallToSubject,
+	refuseMemoryClaimOverlap,
 	renderMemoryClaim,
 	renderMemoryEdge,
+	splitMemoryField,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { createMemoryDeepSnapshotFixture, expectMemoryErrorCode } from '../../setup.js'
@@ -30,8 +37,9 @@ describe('memory helpers', () => {
 		await expectMemoryErrorCode(() => encodeMemoryField(['ok', '']), 'VALUE')
 	})
 
-	it('projects held claims onto plain subject records and rejects prototype pollution paths', async () => {
+	it('projects held claims onto plain subject records and rejects absent, partial, overlapping, or prototype paths', async () => {
 		const status = 'held' as const
+		const contestedStatus = 'contested' as const
 		const recall = Object.freeze({
 			subjects: ['alice'],
 			claims: [
@@ -54,12 +62,15 @@ describe('memory helpers', () => {
 					time: 2,
 				},
 			],
+			contested: [],
 			edges: [],
+			partial: [],
 			truncated: false,
 		})
 		const projected = recallToSubject(recall, 'alice')
 		expect(projected).toEqual({ age: 30, address: { city: 'Boston' } })
-		expect(recallToSubject(recall, 'bob')).toEqual({})
+		await expectMemoryErrorCode(() => recallToSubject(recall, 'bob'), 'MISSING')
+
 		const parentClaim = Object.freeze({
 			id: 'c-parent',
 			subject: 'alice',
@@ -78,32 +89,147 @@ describe('memory helpers', () => {
 			status,
 			time: 2,
 		})
-		const forward = recallToSubject(
+		await expectMemoryErrorCode(
+			() =>
+				recallToSubject(
+					Object.freeze({
+						subjects: ['alice'],
+						claims: [parentClaim, childClaim],
+						contested: [],
+						edges: [],
+						partial: [],
+						truncated: false,
+					}),
+					'alice',
+				),
+			'VALUE',
+		)
+		await expectMemoryErrorCode(
+			() =>
+				recallToSubject(
+					Object.freeze({
+						subjects: ['alice'],
+						claims: [childClaim, parentClaim],
+						contested: [],
+						edges: [],
+						partial: [],
+						truncated: false,
+					}),
+					'alice',
+				),
+			'VALUE',
+		)
+
+		const siblingNameClaim = Object.freeze({
+			id: 'c-name',
+			subject: 'alice',
+			field: ['profile', 'name'],
+			value: Object.freeze({ first: 'Alice' }),
+			confidence: 1,
+			status,
+			time: 1,
+		})
+		const siblingProjected = recallToSubject(
 			Object.freeze({
 				subjects: ['alice'],
-				claims: [parentClaim, childClaim],
+				claims: [siblingNameClaim, childClaim],
+				contested: [],
 				edges: [],
+				partial: [],
 				truncated: false,
 			}),
 			'alice',
 		)
-		const reverse = recallToSubject(
-			Object.freeze({
-				subjects: ['alice'],
-				claims: [childClaim, parentClaim],
-				edges: [],
-				truncated: false,
-			}),
-			'alice',
-		)
-		expect(forward).toEqual({ profile: { name: 'Alice', nested: { role: 'member' }, age: 30 } })
-		expect(reverse).toEqual(forward)
-		const profile = Reflect.get(forward, 'profile')
-		expect(isRecord(profile) && Object.isExtensible(profile) && !Object.isFrozen(profile)).toBe(
-			true,
-		)
-		expect(isRecord(profile) && Reflect.set(profile, 'name', 'Bob')).toBe(true)
-		expect(Reflect.get(parentClaim.value, 'name')).toBe('Alice')
+		expect(siblingProjected).toEqual({ profile: { name: { first: 'Alice' }, age: 30 } })
+		const profile = Reflect.get(siblingProjected, 'profile')
+		const firstNameRecord = isRecord(profile) ? Reflect.get(profile, 'name') : undefined
+		expect(
+			isRecord(firstNameRecord) &&
+				Object.isExtensible(firstNameRecord) &&
+				!Object.isFrozen(firstNameRecord),
+		).toBe(true)
+		expect(isRecord(firstNameRecord) && Reflect.set(firstNameRecord, 'first', 'Bob')).toBe(true)
+		expect(Reflect.get(siblingNameClaim.value, 'first')).toBe('Alice')
+
+		const partialRecall = Object.freeze({
+			subjects: ['alice', 'bob'],
+			claims: [
+				{
+					id: 'c-alice',
+					subject: 'alice',
+					field: 'age',
+					value: 30,
+					confidence: 1,
+					status,
+					time: 1,
+				},
+				{
+					id: 'c-bob',
+					subject: 'bob',
+					field: 'city',
+					value: 'Austin',
+					confidence: 1,
+					status,
+					time: 2,
+				},
+			],
+			contested: [],
+			edges: [],
+			partial: ['alice'],
+			truncated: true,
+		})
+		await expectMemoryErrorCode(() => recallToSubject(partialRecall, 'alice'), 'LIMIT')
+		expect(recallToSubject(partialRecall, 'bob')).toEqual({ city: 'Austin' })
+
+		const contestedRecall = Object.freeze({
+			subjects: ['alice', 'bob'],
+			claims: [
+				{
+					id: 'c-a-held',
+					subject: 'alice',
+					field: 'age',
+					value: 30,
+					confidence: 1,
+					status,
+					time: 1,
+				},
+				{
+					id: 'c-a-safe',
+					subject: 'alice',
+					field: 'city',
+					value: 'Boston',
+					confidence: 1,
+					status,
+					time: 2,
+				},
+			],
+			contested: [
+				{
+					id: 'c-a-chal',
+					subject: 'alice',
+					field: 'age',
+					value: 31,
+					confidence: 1,
+					status: contestedStatus,
+					predecessor: 'c-a-held',
+					time: 3,
+				},
+				{
+					id: 'c-b-chal',
+					subject: 'bob',
+					field: 'city',
+					value: 'Seattle',
+					confidence: 1,
+					status: contestedStatus,
+					time: 4,
+				},
+			],
+			edges: [],
+			partial: [],
+			truncated: false,
+		})
+		expect(recallToSubject(contestedRecall, 'alice')).toEqual({ city: 'Boston' })
+
 		await expectMemoryErrorCode(() => recallToSubject(recall, 'alice\uD800'), 'VALUE')
 		await expectMemoryErrorCode(
 			() =>
@@ -121,7 +247,114 @@ describe('memory helpers', () => {
 								time: 1,
 							},
 						],
+						contested: [],
 						edges: [],
+						partial: [],
+						truncated: false,
+					},
+					'alice',
+				),
+			'VALUE',
+		)
+
+		await expectMemoryErrorCode(
+			() =>
+				recallToSubject(
+					{
+						subjects: ['alice'],
+						claims: [
+							{
+								id: 'dup-1',
+								subject: 'alice',
+								field: 'age',
+								value: 30,
+								confidence: 1,
+								status: 'held',
+								time: 1,
+							},
+							{
+								id: 'dup-2',
+								subject: 'alice',
+								field: ['age'],
+								value: 31,
+								confidence: 1,
+								status: 'held',
+								time: 2,
+							},
+						],
+						contested: [],
+						edges: [],
+						partial: [],
+						truncated: false,
+					},
+					'alice',
+				),
+			'VALUE',
+		)
+		await expectMemoryErrorCode(
+			() =>
+				recallToSubject(
+					{
+						subjects: ['alice'],
+						claims: [
+							{
+								id: 'anc-1',
+								subject: 'alice',
+								field: 'profile',
+								value: { age: 29 },
+								confidence: 1,
+								status: 'held',
+								time: 1,
+							},
+						],
+						contested: [
+							{
+								id: 'desc-c1',
+								subject: 'alice',
+								field: ['profile', 'age'],
+								value: 30,
+								confidence: 1,
+								status: 'contested',
+								time: 2,
+							},
+						],
+						edges: [],
+						partial: [],
+						truncated: false,
+					},
+					'alice',
+				),
+			'VALUE',
+		)
+		await expectMemoryErrorCode(
+			() =>
+				recallToSubject(
+					{
+						subjects: ['alice'],
+						claims: [
+							{
+								id: 'desc-h1',
+								subject: 'alice',
+								field: ['profile', 'age'],
+								value: 29,
+								confidence: 1,
+								status: 'held',
+								time: 1,
+							},
+						],
+						contested: [
+							{
+								id: 'anc-c1',
+								subject: 'alice',
+								field: 'profile',
+								value: { age: 30 },
+								confidence: 1,
+								status: 'contested',
+								time: 2,
+							},
+						],
+						edges: [],
+						partial: [],
 						truncated: false,
 					},
 					'alice',
@@ -130,7 +363,72 @@ describe('memory helpers', () => {
 		)
 	})
 
-	it('renders claims and edges into deterministic lines', () => {
+	it('normalizes fields, checks strict prefixes, compares rows, and detects forgotten or overlapping fields', async () => {
+		expect(normalizeMemoryField('age')).toBe('age')
+		expect(normalizeMemoryField(['age'])).toBe('age')
+		expect(normalizeMemoryField(['profile', 'age'])).toEqual(['profile', 'age'])
+
+		expect(splitMemoryField('age')).toEqual(['age'])
+		expect(splitMemoryField(['profile', 'age'])).toEqual(['profile', 'age'])
+
+		expect(hasStrictMemoryFieldPrefix(['profile'], ['profile', 'age'])).toBe(true)
+		expect(hasStrictMemoryFieldPrefix(['profile'], ['profile'])).toBe(false)
+		expect(hasStrictMemoryFieldPrefix(['profile'], ['profiles', 'age'])).toBe(false)
+
+		expect(computeMemoryMaximumTimestamp([])).toBe(0)
+		expect(computeMemoryMaximumTimestamp([undefined, 12, 40, 8])).toBe(40)
+
+		expect(matchesForgottenMemoryField('age', [['age']])).toBe(true)
+		expect(matchesForgottenMemoryField(['address', 'city'], [['address']])).toBe(true)
+		expect(matchesForgottenMemoryField('addressBook', [['address']])).toBe(false)
+
+		expect(
+			compareMemoryClaimRow(
+				{
+					id: 'c1',
+					subject: 'a',
+					field: '["age"]',
+					value: 1,
+					confidence: 1,
+					status: 'held',
+					time: 1,
+				},
+				{
+					id: 'c2',
+					subject: 'a',
+					field: '["city"]',
+					value: 2,
+					confidence: 1,
+					status: 'held',
+					time: 1,
+				},
+			),
+		).toBeLessThan(0)
+
+		await expectMemoryErrorCode(
+			() =>
+				Promise.resolve(
+					refuseMemoryClaimOverlap(
+						'alice',
+						['profile', 'age'],
+						[
+							{
+								id: 'c-anc',
+								subject: 'alice',
+								field: '["profile"]',
+								value: {},
+								confidence: 1,
+								status: 'held',
+								time: 1,
+							},
+						],
+					),
+				),
+			'VALUE',
+		)
+	})
+
+	it('renders held, contested, and retracted claims and edges into deterministic lines', () => {
 		const snapshot = createMemoryDeepSnapshotFixture()
 		const heldClaim = snapshot.claims[1]
 		const retractedClaim = snapshot.claims[2]
@@ -139,6 +437,17 @@ describe('memory helpers', () => {
 			throw new Error('Expected deep fixture claims and edges')
 		}
 		expect(renderMemoryClaim(heldClaim)).toBe('alice.age = 30 (confidence: 0.95)')
+		expect(
+			renderMemoryClaim({
+				id: 'c-contested',
+				subject: 'alice',
+				field: 'age',
+				value: 31,
+				confidence: 0.5,
+				status: 'contested',
+				time: 1,
+			}),
+		).toBe('alice.age = 31 (confidence: 0.5) [contested]')
 		expect(renderMemoryClaim(retractedClaim)).toBe('alice.address.city = "Boston" [retracted]')
 		expect(renderMemoryEdge(heldEdge)).toBe('alice -[knows]-> bob (confidence: 0.9)')
 	})

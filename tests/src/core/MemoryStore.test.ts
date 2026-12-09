@@ -1,9 +1,9 @@
-import { createInMemoryDriver, DatabaseError } from '@orkestrel/database'
-import { createMemory } from '@src/core'
-import { MemoryStore } from '../../../src/core/MemoryStore.js'
+import { createDatabase, createInMemoryDriver, DatabaseError } from '@orkestrel/database'
+import { createMemory, MEMORY_INDEXES, MEMORY_TABLES, MemoryStore } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	createMemoryDeepSnapshotFixture,
+	createMemoryFailingInsertDriver,
 	expectMemoryErrorCode,
 	runMemoryReentrantEmitterCheck,
 	runMemoryRollbackCheck,
@@ -37,13 +37,13 @@ describe('memory store coordinator', () => {
 		const store = new MemoryStore()
 		expect(store.bound(undefined)).toBe(50)
 		expect(store.bound(25)).toBe(25)
-		expect(store.skip(undefined)).toBe(0)
-		expect(store.skip(10)).toBe(10)
+		expect(store.offset(undefined)).toBe(0)
+		expect(store.offset(10)).toBe(10)
 		await expectMemoryErrorCode(() => store.bound(0), 'LIMIT')
 		await expectMemoryErrorCode(() => store.bound(501), 'LIMIT')
-		await expectMemoryErrorCode(() => store.skip(-1), 'LIMIT')
-		await expectMemoryErrorCode(() => store.skip(1e20), 'LIMIT')
-		expect(store.skip(Number.MAX_SAFE_INTEGER)).toBe(Number.MAX_SAFE_INTEGER)
+		await expectMemoryErrorCode(() => store.offset(-1), 'LIMIT')
+		await expectMemoryErrorCode(() => store.offset(1e20), 'LIMIT')
+		expect(store.offset(Number.MAX_SAFE_INTEGER)).toBe(Number.MAX_SAFE_INTEGER)
 		await expectMemoryErrorCode(
 			() =>
 				store.execute(async () => {
@@ -79,5 +79,182 @@ describe('memory store coordinator', () => {
 		expect(hydrated.claims[0]?.id).toBe('claim-2')
 		await seeded.destroy()
 		await store.destroy(() => undefined)
+	})
+
+	it('maintains a strictly monotonic clock across bursts and driver reopen, and suppresses emits after destroy', async () => {
+		const store = new MemoryStore({ driver: createInMemoryDriver() })
+		const stamps = [store.now(), store.now(), store.now(), store.now()]
+		expect(stamps[1]).toBeGreaterThan(stamps[0] ?? 0)
+		expect(stamps[2]).toBeGreaterThan(stamps[1] ?? 0)
+		expect(stamps[3]).toBeGreaterThan(stamps[2] ?? 0)
+
+		const emitted: string[] = []
+		await store.transact(async (_tx, defer) => {
+			defer(() => emitted.push('should-not-fire'))
+			void store.destroy(() => undefined)
+		})
+		expect(emitted).toEqual([])
+
+		const futureDriver = createInMemoryDriver()
+		const futureTime = Date.now() + 1_000_000
+		const preDb = createDatabase({
+			driver: futureDriver,
+			tables: MEMORY_TABLES,
+			indexes: MEMORY_INDEXES,
+		})
+		await preDb.table('claims').add({
+			id: 'c-future',
+			subject: 'alice',
+			field: '["role"]',
+			value: 'member',
+			confidence: 1,
+			status: 'retracted',
+			retired: futureTime + 50,
+			time: futureTime,
+		})
+		await preDb.close()
+
+		const reopened = createMemory({ driver: futureDriver })
+		const created = await reopened.claims.add({ subject: 'alice', field: 'age', value: 30 })
+		expect(created.time).toBeGreaterThan(futureTime + 50)
+		await reopened.destroy()
+
+		// Verify clock sync picks up persisted timestamps across artifacts, edges, and episodes too.
+		const multiDriver = createInMemoryDriver()
+		const multiTime = Date.now() + 2_000_000
+		const seedDb = createDatabase({
+			driver: multiDriver,
+			tables: MEMORY_TABLES,
+			indexes: MEMORY_INDEXES,
+		})
+		await seedDb.table('artifacts').add({
+			id: '["recipe","old",1]',
+			category: 'recipe',
+			name: 'old',
+			version: 1,
+			hash: 'h1',
+			payload: {},
+			time: multiTime + 10,
+		})
+		await seedDb.table('edges').add({
+			id: '["alice","knows","bob"]',
+			source: 'alice',
+			label: 'knows',
+			target: 'bob',
+			confidence: 1,
+			status: 'retracted',
+			retired: multiTime + 30,
+			time: multiTime + 20,
+		})
+		await seedDb.table('episodes').add({
+			id: 'ep-future',
+			session: 's1',
+			category: 'turn',
+			payload: {},
+			time: multiTime + 40,
+		})
+		await seedDb.close()
+		const reopenedMulti = createMemory({ driver: multiDriver })
+		const epNext = await reopenedMulti.episodes.add({
+			session: 's1',
+			category: 'turn',
+			payload: {},
+		})
+		expect(epNext.time).toBeGreaterThan(multiTime + 40)
+		await reopenedMulti.destroy()
+
+		// Rollback on restore after empty() must not mark #clockSynced = true prematurely.
+		const rollbackTime = Date.now() + 3_000_000
+		const inner = createInMemoryDriver()
+		const rollbackDb = createDatabase({
+			driver: inner,
+			tables: MEMORY_TABLES,
+			indexes: MEMORY_INDEXES,
+		})
+		await rollbackDb.table('claims').add({
+			id: 'c-future-rb',
+			subject: 'alice',
+			field: '["role"]',
+			value: 'member',
+			confidence: 1,
+			status: 'held',
+			time: rollbackTime,
+		})
+		await rollbackDb.close()
+		const failInsert = { active: true }
+		const failingDriver = createMemoryFailingInsertDriver(
+			inner,
+			'claims',
+			() => failInsert.active,
+			() => new DatabaseError('DRIVER', 'injected write failure'),
+		)
+		const rbMemory = createMemory({ driver: failingDriver })
+		await expect(rbMemory.restore(createMemoryDeepSnapshotFixture())).rejects.toThrow(
+			'injected write failure',
+		)
+		failInsert.active = false
+		const postRollback = await rbMemory.claims.add({ subject: 'bob', field: 'age', value: 25 })
+		expect(postRollback.time).toBeGreaterThan(rollbackTime)
+		await rbMemory.destroy()
+
+		// Clock overflow past Number.MAX_SAFE_INTEGER refuses with LIMIT instead of losing precision.
+		const maxedMemory = createMemory({
+			snapshot: {
+				...createMemoryDeepSnapshotFixture(),
+				artifacts: [
+					{
+						id: '["recipe","max",1]',
+						category: 'recipe',
+						name: 'max',
+						version: 1,
+						hash: 'h1',
+						payload: {},
+						time: Number.MAX_SAFE_INTEGER,
+					},
+				],
+			},
+		})
+		await expectMemoryErrorCode(
+			() => maxedMemory.claims.add({ subject: 'alice', field: 'overflow', value: 1 }),
+			'LIMIT',
+		)
+		await maxedMemory.destroy()
+
+		// Direct MemoryStore.transact always syncs clock ahead of persisted maxima, and seed/empty run atomically.
+		const directFutureTime = Date.now() + 5_000_000
+		const preSeeded = createInMemoryDriver()
+		const directSeedDb = createDatabase({
+			driver: preSeeded,
+			tables: MEMORY_TABLES,
+			indexes: MEMORY_INDEXES,
+		})
+		await directSeedDb.table('claims').add({
+			id: 'c-future-direct',
+			subject: 'alice',
+			field: '["role"]',
+			value: 'lead',
+			confidence: 1,
+			status: 'held',
+			time: directFutureTime,
+		})
+		await directSeedDb.close()
+		const directStore = new MemoryStore({ driver: preSeeded })
+		const directClaim = await directStore.transact((storage, defer) =>
+			directStore.claim(storage, { subject: 'bob', field: 'age', value: 42 }, undefined, defer),
+		)
+		expect(directClaim.time).toBeGreaterThan(directFutureTime)
+		await expectMemoryErrorCode(
+			() => directStore.seed(JSON.parse('{"artifacts":"bad"}')),
+			'SNAPSHOT',
+		)
+		await directStore.seed(createMemoryDeepSnapshotFixture())
+		expect(
+			await directStore.execute(async (db) => (await db.table('claims').records()).length),
+		).toBe(3)
+		await directStore.empty()
+		expect(
+			await directStore.execute(async (db) => (await db.table('claims').records()).length),
+		).toBe(0)
+		await directStore.destroy(() => undefined)
 	})
 })

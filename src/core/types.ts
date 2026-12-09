@@ -1,11 +1,18 @@
-import type { FieldPath, JSONValue } from '@orkestrel/contract'
-import type { DriverInterface, OperationOptions } from '@orkestrel/database'
+import type { FieldPath, JSONValue, OptionFault } from '@orkestrel/contract'
+import type {
+	DatabaseInterface,
+	DatabaseStorageInterface,
+	DriverInterface,
+	OperationOptions,
+} from '@orkestrel/database'
 import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
 import type {
 	MEMORY_CLAIM_STATUSES,
 	MEMORY_EDGE_STATUSES,
 	MEMORY_ERROR_CODES,
 } from './constants.js'
+import type { MemoryError } from './errors.js'
+import type { MEMORY_TABLES } from './schemas.js'
 
 /** Names a machine-readable {@link MemoryError} code. */
 export type MemoryErrorCode = (typeof MEMORY_ERROR_CODES)[number]
@@ -42,6 +49,7 @@ export interface MemoryArtifact {
 	readonly hash: string
 	readonly parent?: string
 	readonly payload: JSONValue
+	/** Strictly monotonic creation timestamp (store clock; may lead wall clock during write bursts). */
 	readonly time: number
 }
 
@@ -72,6 +80,7 @@ export interface MemoryClaim {
 	readonly status: MemoryClaimStatus
 	readonly predecessor?: string
 	readonly retired?: number
+	/** Strictly monotonic creation timestamp (store clock; may lead wall clock during write bursts). */
 	readonly time: number
 }
 
@@ -82,6 +91,22 @@ export interface MemoryClaimInput {
 	readonly value: JSONValue
 	readonly confidence?: number
 	readonly episode?: string
+}
+
+/**
+ * Supplies an explicit revision that supersedes every active claim on `(subject, field)`.
+ *
+ * @remarks
+ * A revision is the grounded input passed to {@link MemoryClaimManagerInterface.supersede} (and
+ * {@link MemoryCommitInput.revisions}): unlike {@link MemoryClaimInput}, `episode` is required so
+ * every explicit belief replacement records its grounding provenance.
+ */
+export interface MemoryRevisionInput {
+	readonly subject: string
+	readonly field: FieldPath
+	readonly value: JSONValue
+	readonly confidence?: number
+	readonly episode: string
 }
 
 /** Configures claim listing, filtering, pagination, and abort. */
@@ -102,6 +127,7 @@ export interface MemoryEdge {
 	readonly confidence: number
 	readonly status: MemoryEdgeStatus
 	readonly retired?: number
+	/** Strictly monotonic creation timestamp (store clock; may lead wall clock during write bursts). */
 	readonly time: number
 }
 
@@ -130,11 +156,13 @@ export interface MemoryEpisode {
 	readonly session: string
 	readonly category: string
 	readonly payload: JSONValue
+	/** Strictly monotonic creation timestamp (store clock; may lead wall clock during write bursts). */
 	readonly time: number
 }
 
-/** Supplies an episodic event for insertion. */
+/** Supplies an episodic event for insertion, with an optional caller-assigned identifier. */
 export interface MemoryEpisodeInput {
+	readonly id?: string
 	readonly session: string
 	readonly category: string
 	readonly payload: JSONValue
@@ -160,17 +188,50 @@ export interface MemoryGround {
 	readonly episode: string
 }
 
-/** Configures a bounded multi-subject recall over held claims and edges. */
+/** Configures subject retraction scope and optional cancellation for {@link MemoryInterface.forget}. */
+export interface MemoryForgetOptions extends OperationOptions {
+	/**
+	 * Optional field paths to retract on the subject.
+	 *
+	 * @remarks
+	 * When omitted, retracts every active (`'held'` and `'contested'`) claim on the subject and all
+	 * incident `'held'` edges. When empty (`[]`), performs no retractions. When non-empty, retracts
+	 * active claims matching any listed path or its strict descendants while leaving edges untouched.
+	 */
+	readonly fields?: readonly FieldPath[]
+}
+
+/** Supplies a batch of memory writes executed atomically inside one transaction. */
+export interface MemoryCommitInput {
+	readonly episodes?: readonly MemoryEpisodeInput[]
+	readonly artifacts?: readonly MemoryArtifactInput[]
+	readonly claims?: readonly MemoryClaimInput[]
+	readonly revisions?: readonly MemoryRevisionInput[]
+	readonly edges?: readonly MemoryEdgeInput[]
+}
+
+/** Holds the committed records produced by {@link MemoryInterface.commit}, positionally aligned to inputs. */
+export interface MemoryCommitResult {
+	readonly episodes: readonly MemoryEpisode[]
+	readonly artifacts: readonly MemoryArtifact[]
+	readonly claims: readonly MemoryClaim[]
+	readonly revisions: readonly MemoryClaim[]
+	readonly edges: readonly MemoryEdge[]
+}
+
+/** Configures a bounded multi-subject recall over claims and held edges. */
 export interface MemoryRecallQuery extends OperationOptions {
 	readonly subjects: readonly string[]
 	readonly limit?: number
 }
 
-/** Holds deeply frozen held claims and edges recalled for a set of subjects. */
+/** Holds deeply frozen held claims, contested claims, and edges recalled for a set of subjects. */
 export interface MemoryRecall {
 	readonly subjects: readonly string[]
 	readonly claims: readonly MemoryClaim[]
+	readonly contested: readonly MemoryClaim[]
 	readonly edges: readonly MemoryEdge[]
+	readonly partial: readonly string[]
 	readonly truncated: boolean
 }
 
@@ -194,11 +255,15 @@ export type MemoryArtifactManagerEventMap = {
 
 /** Declares the push observation events emitted by {@link MemoryClaimManagerInterface}. */
 export type MemoryClaimManagerEventMap = {
-	/** Fires after a held claim is inserted, carrying its record id. */
+	/** Fires after a claim (`'held'` or `'contested'`) is inserted, carrying its record id. */
 	readonly add: readonly [id: string]
-	/** Fires after a claim supersedes an earlier held claim, carrying both ids. */
+	/** Fires when an active claim receives new corroboration or updated confidence, carrying its id. */
+	readonly corroborate: readonly [id: string]
+	/** Fires after a new differing value enters as `'contested'` alongside an incumbent claim. */
+	readonly contest: readonly [id: string, incumbent: string]
+	/** Fires after a revision supersedes an earlier active claim, carrying both ids. */
 	readonly supersede: readonly [id: string, predecessor: string]
-	/** Fires after a held claim transitions to retracted, carrying its record id. */
+	/** Fires after an active (`'held'` or `'contested'`) claim transitions to `'retracted'`, carrying its id. */
 	readonly retract: readonly [id: string]
 }
 
@@ -303,19 +368,27 @@ export interface MemoryClaimManagerInterface {
 	 */
 	claims(query?: MemoryClaimQuery): Promise<readonly MemoryClaim[]>
 	/**
-	 * Records a claim with AGM belief contraction over any existing held claim on `(subject, field)`.
+	 * Records a claim over any existing active claims on `(subject, field)`, corroborating matching values or holding conflicting additions as `'contested'`.
 	 *
 	 * @param input - Subject, field path, JSON value, optional confidence, and optional episode id
 	 * @param options - Optional abort signal
-	 * @returns The active held claim record
+	 * @returns The held or contested claim record
 	 */
 	add(input: MemoryClaimInput, options?: OperationOptions): Promise<MemoryClaim>
 	/**
-	 * Retracts one held claim by id; superseded or retracted claims return false.
+	 * Replaces every active (`'held'` and `'contested'`) claim on `(subject, field)` with one grounded `'held'` revision.
+	 *
+	 * @param input - Subject, field path, JSON value, optional confidence, and required episode id
+	 * @param options - Optional abort signal
+	 * @returns The newly inserted `'held'` claim record
+	 */
+	supersede(input: MemoryRevisionInput, options?: OperationOptions): Promise<MemoryClaim>
+	/**
+	 * Retracts one active (`'held'` or `'contested'`) claim by id; superseded or already retracted claims return false.
 	 *
 	 * @param id - Target claim id
 	 * @param options - Optional abort signal
-	 * @returns True if the claim transitioned from held to retracted; false otherwise
+	 * @returns True if the claim transitioned to `'retracted'`; false otherwise
 	 */
 	retract(id: string, options?: OperationOptions): Promise<boolean>
 	/**
@@ -418,23 +491,31 @@ export interface MemoryInterface {
 	readonly edges: MemoryEdgeManagerInterface
 	readonly episodes: MemoryEpisodeManagerInterface
 	/**
-	 * Recalls held claims and edges for `query.subjects` in at most three database reads.
+	 * Recalls held claims, contested claims, and held edges per subject in `query.subjects`.
 	 *
-	 * @param query - Subject ids, optional limit cap, and optional abort signal
-	 * @returns Deeply frozen held claims, incident held edges, and truncation flag
+	 * @param query - Subject ids, per-subject cap, and optional abort signal
+	 * @returns Deeply frozen claims, contested claims, incident held edges, partial subjects, and truncation flag
 	 */
 	recall(query: MemoryRecallQuery): Promise<MemoryRecall>
 	/**
-	 * Retracts every held claim on `subject` and every held edge incident to `subject`.
+	 * Retracts active claims on `subject` (and incident held edges when `options.fields` is omitted).
 	 *
 	 * @remarks
 	 * Retracted claim and edge rows remain stored for provenance and history; `artifacts` and
 	 * `episodes` remain untouched.
 	 *
 	 * @param subject - Subject identifier to forget
-	 * @param options - Optional abort signal
+	 * @param options - Optional field scope and abort signal
 	 */
-	forget(subject: string, options?: OperationOptions): Promise<void>
+	forget(subject: string, options?: MemoryForgetOptions): Promise<void>
+	/**
+	 * Executes episodes, artifacts, claims, revisions, and edges atomically inside one transaction.
+	 *
+	 * @param input - Optional ordered lists of writes and revisions to commit together
+	 * @param options - Optional abort signal
+	 * @returns Committed records positionally aligned with each supplied input list
+	 */
+	commit(input: MemoryCommitInput, options?: OperationOptions): Promise<MemoryCommitResult>
 	/**
 	 * Captures a complete, deep-cloned portable snapshot of all six relational memory tables.
 	 *
@@ -457,4 +538,90 @@ export interface MemoryInterface {
 	clear(options?: OperationOptions): Promise<void>
 	/** Closes the backing database, clears internal resources, and destroys every sub-manager emitter. */
 	destroy(): Promise<void>
+}
+
+/** Exposes the four domain event emitters owned by {@link MemoryStoreInterface}. */
+export interface MemoryStoreEmitterMap {
+	readonly artifacts: EmitterInterface<MemoryArtifactManagerEventMap>
+	readonly claims: EmitterInterface<MemoryClaimManagerEventMap>
+	readonly edges: EmitterInterface<MemoryEdgeManagerEventMap>
+	readonly episodes: EmitterInterface<MemoryEpisodeManagerEventMap>
+}
+
+/** Coordinates internal storage transactions, clock synchronization, emitters, and lifecycle for {@link Memory}. */
+export interface MemoryStoreInterface {
+	readonly emitters: MemoryStoreEmitterMap
+	/** Verifies the store has not been destroyed, throwing `DESTROYED` otherwise. */
+	alive(): void
+	/** Generates a strictly monotonic store timestamp ahead of persisted records and wall clock time. */
+	now(): number
+	/** Validates an optional query limit and resolves the store default when omitted. */
+	bound(limit?: number): number
+	/** Validates an optional pagination offset and defaults omitted values to zero. */
+	offset(value?: number): number
+	/** Throws an `ABORT` error when the supplied abort signal is already aborted. */
+	check(signal?: AbortSignal): void
+	/** Translates an option validation fault into a branded {@link MemoryError}. */
+	refuse(fault: OptionFault): MemoryError
+	/** Validates per-operation database options against allowed keys and an optional abort signal. */
+	options(value?: OperationOptions): OperationOptions | undefined
+	/** Deeply freezes a plain object or array value in place for immutable recall output. */
+	freeze<T>(value: T): T
+	/** Runs read work sequentially through the FIFO database queue with lazy constructor hydration. */
+	execute<R>(
+		work: (
+			database: DatabaseInterface<typeof MEMORY_TABLES>,
+			defer: (action: () => void) => void,
+		) => Promise<R>,
+		options?: OperationOptions,
+	): Promise<R>
+	/** Runs read-write work inside one serialized transaction, deferring callbacks until commit succeeds. */
+	transact<R>(
+		work: (
+			storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+			defer: (action: () => void) => void,
+		) => Promise<R>,
+		options?: OperationOptions,
+	): Promise<R>
+	/** Inserts one validated episode record inside an active transaction and defers its event. */
+	episode(
+		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		input: MemoryEpisodeInput,
+		options: OperationOptions | undefined,
+		defer: (action: () => void) => void,
+	): Promise<MemoryEpisode>
+	/** Appends or deduplicates one versioned artifact with ancestor cycle checks inside an active transaction. */
+	artifact(
+		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		input: MemoryArtifactInput,
+		options: OperationOptions | undefined,
+		defer: (action: () => void) => void,
+	): Promise<MemoryArtifact>
+	/** Inserts, corroborates, or contests a claim against existing active field claims inside an active transaction. */
+	claim(
+		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		input: MemoryClaimInput,
+		options: OperationOptions | undefined,
+		defer: (action: () => void) => void,
+	): Promise<MemoryClaim>
+	/** Replaces every active claim on a field with one grounded revision inside an active transaction. */
+	supersede(
+		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		input: MemoryRevisionInput,
+		options: OperationOptions | undefined,
+		defer: (action: () => void) => void,
+	): Promise<MemoryClaim>
+	/** Upserts or reactivates one held edge with optional episode provenance inside an active transaction. */
+	edge(
+		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		input: MemoryEdgeInput,
+		options: OperationOptions | undefined,
+		defer: (action: () => void) => void,
+	): Promise<MemoryEdge>
+	/** Atomically clears and replaces all six memory tables from a validated snapshot. */
+	seed(snapshot: MemorySnapshot, options?: OperationOptions): Promise<void>
+	/** Atomically clears every row across all six memory tables. */
+	empty(options?: OperationOptions): Promise<void>
+	/** Drains queued transactions, closes the database, destroys emitters, and runs teardown. */
+	destroy(teardown: () => void): Promise<void>
 }

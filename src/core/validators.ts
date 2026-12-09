@@ -6,6 +6,8 @@ import type {
 	MemoryClaim,
 	MemoryClaimInput,
 	MemoryClaimStatus,
+	MemoryCommitInput,
+	MemoryCommitResult,
 	MemoryEdge,
 	MemoryEdgeInput,
 	MemoryEdgeStatus,
@@ -14,11 +16,13 @@ import type {
 	MemoryErrorCode,
 	MemoryGround,
 	MemoryRecall,
+	MemoryRevisionInput,
 	MemorySnapshot,
 	MemorySupport,
 } from './types.js'
 import {
 	arrayOf,
+	canonicalStringify,
 	isBoolean,
 	isJSONValue,
 	isNonEmptyString,
@@ -217,7 +221,32 @@ export const isMemoryClaim: Guard<MemoryClaim> = whereOf(
 		['predecessor', 'retired'],
 	),
 	(claim): claim is MemoryClaim =>
-		(claim.status === 'held') === (claim.retired === undefined) && claim.predecessor !== claim.id,
+		(claim.status === 'held' || claim.status === 'contested') === (claim.retired === undefined) &&
+		claim.predecessor !== claim.id,
+)
+
+/**
+ * Determines whether a value is an exact {@link MemoryRevisionInput} record with required `episode`.
+ *
+ * @param value - The value to test
+ * @returns True if `value` is a valid {@link MemoryRevisionInput}; false otherwise
+ *
+ * @example
+ * ```ts
+ * import { isMemoryRevisionInput } from '@orkestrel/memory'
+ *
+ * isMemoryRevisionInput({ subject: 'alice', field: 'age', value: 31, episode: 'ep1' }) // true
+ * ```
+ */
+export const isMemoryRevisionInput: Guard<MemoryRevisionInput> = recordOf(
+	{
+		subject: (entry): entry is string => isNonEmptyString(entry) && entry.isWellFormed(),
+		field: isMemoryFieldPath,
+		value: isJSONValue,
+		confidence: (entry): entry is number => isNonNegativeNumber(entry) && entry <= 1,
+		episode: (entry): entry is string => isNonEmptyString(entry) && entry.isWellFormed(),
+	},
+	['confidence'],
 )
 
 /**
@@ -342,11 +371,15 @@ export const isMemoryEpisode: Guard<MemoryEpisode> = recordOf({
  * isMemoryEpisodeInput({ session: 's1', category: 'turn', payload: {} }) // true
  * ```
  */
-export const isMemoryEpisodeInput: Guard<MemoryEpisodeInput> = recordOf({
-	session: (entry): entry is string => isNonEmptyString(entry) && entry.isWellFormed(),
-	category: (entry): entry is string => isNonEmptyString(entry) && entry.isWellFormed(),
-	payload: isJSONValue,
-})
+export const isMemoryEpisodeInput: Guard<MemoryEpisodeInput> = recordOf(
+	{
+		id: (entry): entry is string => isNonEmptyString(entry) && entry.isWellFormed(),
+		session: (entry): entry is string => isNonEmptyString(entry) && entry.isWellFormed(),
+		category: (entry): entry is string => isNonEmptyString(entry) && entry.isWellFormed(),
+		payload: isJSONValue,
+	},
+	['id'],
+)
 
 /**
  * Determines whether a value is an exact {@link MemorySupport} link record.
@@ -385,7 +418,52 @@ export const isMemoryGround: Guard<MemoryGround> = recordOf({
 })
 
 /**
- * Determines whether a value is an exact {@link MemoryRecall} record containing only held claims and edges.
+ * Determines whether a value is an exact {@link MemoryCommitInput} record.
+ *
+ * @param value - The value to test
+ * @returns True if `value` is a valid {@link MemoryCommitInput}; false otherwise
+ *
+ * @example
+ * ```ts
+ * import { isMemoryCommitInput } from '@orkestrel/memory'
+ *
+ * isMemoryCommitInput({ claims: [{ subject: 'alice', field: 'age', value: 30 }] }) // true
+ * ```
+ */
+export const isMemoryCommitInput: Guard<MemoryCommitInput> = recordOf(
+	{
+		episodes: arrayOf(isMemoryEpisodeInput),
+		artifacts: arrayOf(isMemoryArtifactInput),
+		claims: arrayOf(isMemoryClaimInput),
+		revisions: arrayOf(isMemoryRevisionInput),
+		edges: arrayOf(isMemoryEdgeInput),
+	},
+	['episodes', 'artifacts', 'claims', 'revisions', 'edges'],
+)
+
+/**
+ * Determines whether a value is an exact {@link MemoryCommitResult} record.
+ *
+ * @param value - The value to test
+ * @returns True if `value` is a valid {@link MemoryCommitResult}; false otherwise
+ *
+ * @example
+ * ```ts
+ * import { isMemoryCommitResult } from '@orkestrel/memory'
+ *
+ * isMemoryCommitResult({ episodes: [], artifacts: [], claims: [], revisions: [], edges: [] }) // true
+ * ```
+ */
+export const isMemoryCommitResult: Guard<MemoryCommitResult> = recordOf({
+	episodes: arrayOf(isMemoryEpisode),
+	artifacts: arrayOf(isMemoryArtifact),
+	claims: arrayOf(isMemoryClaim),
+	revisions: arrayOf(isMemoryClaim),
+	edges: arrayOf(isMemoryEdge),
+})
+
+/**
+ * Determines whether a value is an exact {@link MemoryRecall} record obeying claim status and partial invariants.
  *
  * @param value - The value to test
  * @returns True if `value` is a valid {@link MemoryRecall}; false otherwise
@@ -394,19 +472,30 @@ export const isMemoryGround: Guard<MemoryGround> = recordOf({
  * ```ts
  * import { isMemoryRecall } from '@orkestrel/memory'
  *
- * isMemoryRecall({ subjects: ['alice'], claims: [], edges: [], truncated: false }) // true
+ * isMemoryRecall({ subjects: ['alice'], claims: [], contested: [], edges: [], partial: [], truncated: false }) // true
  * ```
  */
 export const isMemoryRecall: Guard<MemoryRecall> = whereOf(
 	recordOf({
 		subjects: arrayOf((entry): entry is string => isNonEmptyString(entry) && entry.isWellFormed()),
 		claims: arrayOf(isMemoryClaim),
+		contested: arrayOf(isMemoryClaim),
 		edges: arrayOf(isMemoryEdge),
+		partial: arrayOf((entry): entry is string => isNonEmptyString(entry) && entry.isWellFormed()),
 		truncated: isBoolean,
 	}),
-	(recall): recall is MemoryRecall =>
-		recall.claims.every((claim) => claim.status === 'held') &&
-		recall.edges.every((edge) => edge.status === 'held'),
+	(recall): recall is MemoryRecall => {
+		const subjects = new Set(recall.subjects)
+		const partial = new Set(recall.partial)
+		return (
+			partial.size === recall.partial.length &&
+			recall.partial.every((subject) => subjects.has(subject)) &&
+			(recall.partial.length === 0 || recall.truncated) &&
+			recall.claims.every((claim) => claim.status === 'held') &&
+			recall.contested.every((claim) => claim.status === 'contested') &&
+			recall.edges.every((edge) => edge.status === 'held')
+		)
+	},
 )
 
 /**
@@ -440,6 +529,9 @@ export const isMemorySnapshot: Guard<MemorySnapshot> = whereOf(
 			),
 		)
 		if (artifactTriples.size !== snapshot.artifacts.length) return false
+		if (!snapshot.artifacts.every((artifact) => artifact.parent !== artifact.id)) {
+			return false
+		}
 
 		const claimIds = new Set(snapshot.claims.map((claim) => claim.id))
 		if (claimIds.size !== snapshot.claims.length) return false
@@ -459,6 +551,63 @@ export const isMemorySnapshot: Guard<MemorySnapshot> = whereOf(
 			)
 		) {
 			return false
+		}
+
+		for (const nextById of [
+			new Map(snapshot.artifacts.map((artifact) => [artifact.id, artifact.parent])),
+			new Map(snapshot.claims.map((claim) => [claim.id, claim.predecessor])),
+		]) {
+			const children = new Map<string, string[]>()
+			const roots: string[] = []
+			for (const [id, parent] of nextById.entries()) {
+				if (parent === undefined || !nextById.has(parent)) {
+					roots.push(id)
+				} else {
+					const siblings = children.get(parent) ?? []
+					siblings.push(id)
+					children.set(parent, siblings)
+				}
+			}
+			const visited = new Set(roots)
+			const worklist = [...roots]
+			for (const current of worklist) {
+				for (const child of children.get(current) ?? []) {
+					if (!visited.has(child)) {
+						visited.add(child)
+						worklist.push(child)
+					}
+				}
+			}
+			if (visited.size !== nextById.size) return false
+		}
+
+		const activeBySubject = new Map<
+			string,
+			Array<{ readonly key: string; readonly segments: readonly string[]; readonly value: string }>
+		>()
+		for (const claim of snapshot.claims) {
+			if (claim.status !== 'held' && claim.status !== 'contested') continue
+			const segments = typeof claim.field === 'string' ? [claim.field] : claim.field
+			const key = JSON.stringify(segments)
+			const value = canonicalStringify(claim.value) ?? ''
+			const list = activeBySubject.get(claim.subject) ?? []
+			for (const existing of list) {
+				if (existing.key === key && existing.value === value) return false
+				if (
+					existing.segments.length < segments.length &&
+					existing.segments.every((segment, index) => segments[index] === segment)
+				) {
+					return false
+				}
+				if (
+					segments.length < existing.segments.length &&
+					segments.every((segment, index) => existing.segments[index] === segment)
+				) {
+					return false
+				}
+			}
+			list.push({ key, segments, value })
+			activeBySubject.set(claim.subject, list)
 		}
 
 		const edgeIds = new Set(snapshot.edges.map((edge) => edge.id))

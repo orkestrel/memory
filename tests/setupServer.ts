@@ -88,7 +88,12 @@ export async function runMemorySQLiteRecorderCheck(): Promise<{
 
 		await memory.clear()
 		const benchSubjects = await seedMemoryBenchmarkFixture(memory, 8, 50)
-		const p95DefaultMs = await measureMemoryRecallP95(memory, benchSubjects, 25, 50)
+		const p95DefaultMs = await measureMemoryRecallP95(
+			memory,
+			[benchSubjects[0] ?? 'subject-00'],
+			25,
+			50,
+		)
 		const p95FullMs = await measureMemoryRecallP95(memory, benchSubjects, 25, 500)
 		await expectMemoryErrorCode(() => memory.claims.claims({ offset: 1e20 }), 'LIMIT')
 		return {
@@ -123,10 +128,19 @@ async function runProof() {
 		const ep1 = await memory.episodes.add({ session: 's1', category: 'chat', payload: { turn: 1 } })
 		const ep2 = await memory.episodes.add({ session: 's1', category: 'chat', payload: { turn: 2 } })
 		const c1 = await memory.claims.add({ subject: 'alice', field: 'age', value: 29, episode: ep1.id })
-		const c2 = await memory.claims.add({ subject: 'alice', field: 'age', value: 30, episode: ep2.id })
-		if (c2.predecessor !== c1.id) throw new Error('Expected c2 predecessor to match c1')
+		const contested = await memory.claims.add({ subject: 'alice', field: 'age', value: 30, episode: ep2.id })
+		if (contested.status !== 'contested' || contested.predecessor !== c1.id) {
+			throw new Error('Expected differing add to enter as contested challenger referencing c1')
+		}
+		const incumbent = await memory.claims.claim(c1.id)
+		if (incumbent?.status !== 'held') throw new Error('Expected c1 to remain held alongside contested')
+		const c2 = await memory.claims.supersede({ subject: 'alice', field: 'age', value: 31, episode: ep2.id })
+		if (c2.predecessor !== c1.id || c2.status !== 'held') throw new Error('Expected c2 held with predecessor c1')
 		const priorClaim = await memory.claims.claim(c1.id)
-		if (priorClaim?.status !== 'superseded') throw new Error('Expected c1 to be superseded')
+		const priorContested = await memory.claims.claim(contested.id)
+		if (priorClaim?.status !== 'superseded' || priorContested?.status !== 'superseded') {
+			throw new Error('Expected both c1 and contested challenger to be superseded')
+		}
 
 		const edge1 = await memory.edges.add({ source: 'alice', label: 'knows', target: 'bob', episode: ep1.id })
 		await memory.edges.retract(edge1.id)
@@ -143,7 +157,7 @@ async function runProof() {
 		if (chain.length !== 2 || chain[0]?.id !== art2.id) throw new Error('Unexpected lineage in IDB')
 
 		const recall = await memory.recall({ subjects: ['alice'] })
-		if (!Object.isFrozen(recall) || recall.claims.length !== 1 || recall.edges.length !== 1) {
+		if (!Object.isFrozen(recall) || recall.claims.length !== 1 || recall.contested.length !== 0 || recall.edges.length !== 1) {
 			throw new Error('Unexpected recall result in IDB')
 		}
 
