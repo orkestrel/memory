@@ -1,0 +1,249 @@
+import {
+	appendMatrixConflict,
+	buildMatrixSubjects,
+	dropMatrixRow,
+	executeScenarios,
+	filterMatrixDistinct,
+	filterMatrixRows,
+	replaceMatrixOutcome,
+	replaceMatrixRow,
+	replaceMatrixWhy,
+	scanMatrix,
+	scanMatrixCases,
+	scanMatrixIdle,
+	scanMatrixSilent,
+	scanMatrixSpoken,
+	scanMatrixTransitions,
+	scanMatrixUnlisted,
+} from '@orkestrel/test'
+import { listMatrices, readMatrices, readMatrix } from '@orkestrel/test/server'
+import { describe, expect, it } from 'vitest'
+import {
+	buildMemoryArtifactsMatrixCases,
+	buildMemoryClaimsMatrixCases,
+	buildMemoryConcurrencyMatrixCases,
+	buildMemoryConcurrencyScenarios,
+	buildMemoryContractionMatrixCases,
+	buildMemoryEdgesMatrixCases,
+	buildMemoryRecallMatrixCases,
+	buildMemorySnapshotMatrixCases,
+	createMemoryConcurrencyContext,
+	MEMORY_ARTIFACT_EXISTING,
+	MEMORY_ARTIFACT_OPS,
+	MEMORY_ARTIFACT_PARENTS,
+	MEMORY_CLAIM_EVENTS,
+	MEMORY_CLAIM_STATES,
+	MEMORY_CONCURRENCY_EVENTS,
+	MEMORY_CONCURRENCY_STATES,
+	MEMORY_CONTRACTION_CLAIMS,
+	MEMORY_CONTRACTION_REFUSALS,
+	MEMORY_EDGE_EVENTS,
+	MEMORY_EDGE_STATES,
+	MEMORY_RECALL_LIMITS,
+	MEMORY_RECALL_OVERFLOWS,
+	MEMORY_RECALL_SUBJECTS,
+	MEMORY_SNAPSHOT_LIFECYCLES,
+	MEMORY_SNAPSHOT_PAYLOADS,
+	MEMORY_SNAPSHOT_SIGNALS,
+} from './setup.js'
+import { MEMORY_MATRICES_DIRECTORY } from './setupServer.js'
+
+describe('memory decision and transition matrices', () => {
+	const matrices = readMatrices(MEMORY_MATRICES_DIRECTORY)
+	const artifacts = readMatrix(MEMORY_MATRICES_DIRECTORY, 'artifacts')
+	const claims = readMatrix(MEMORY_MATRICES_DIRECTORY, 'claims')
+	const concurrency = readMatrix(MEMORY_MATRICES_DIRECTORY, 'concurrency')
+	const contraction = readMatrix(MEMORY_MATRICES_DIRECTORY, 'contraction')
+	const edges = readMatrix(MEMORY_MATRICES_DIRECTORY, 'edges')
+	const recall = readMatrix(MEMORY_MATRICES_DIRECTORY, 'recall')
+	const snapshot = readMatrix(MEMORY_MATRICES_DIRECTORY, 'snapshot')
+
+	it('discovers all seven declared matrices and verifies zero structural conflicts', () => {
+		expect(listMatrices(MEMORY_MATRICES_DIRECTORY)).toEqual([
+			'artifacts',
+			'claims',
+			'concurrency',
+			'contraction',
+			'edges',
+			'recall',
+			'snapshot',
+		])
+		expect(matrices.map((matrix) => matrix.scope)).toEqual([
+			'artifacts',
+			'claims',
+			'concurrency',
+			'contraction',
+			'edges',
+			'recall',
+			'snapshot',
+		])
+		expect(scanMatrix(artifacts)).toEqual([])
+		expect(scanMatrix(claims)).toEqual([])
+		expect(scanMatrix(concurrency)).toEqual([])
+		expect(scanMatrix(contraction)).toEqual([])
+		expect(scanMatrix(edges)).toEqual([])
+		expect(scanMatrix(recall)).toEqual([])
+		expect(scanMatrix(snapshot)).toEqual([])
+	})
+
+	it('verifies complete transition and case coverage for claims and edges state machines', async () => {
+		const claimCases = filterMatrixDistinct(await buildMemoryClaimsMatrixCases())
+		const claimSubjects = buildMatrixSubjects({
+			from: MEMORY_CLAIM_STATES,
+			event: MEMORY_CLAIM_EVENTS,
+		})
+		expect(
+			scanMatrixTransitions(claims, {
+				states: MEMORY_CLAIM_STATES,
+				events: MEMORY_CLAIM_EVENTS,
+				initial: ['absent'],
+				terminal: ['superseded', 'retracted'],
+			}),
+		).toEqual([])
+		expect(scanMatrixUnlisted(claims, 'from', MEMORY_CLAIM_STATES)).toEqual([])
+		expect(scanMatrixUnlisted(claims, 'event', MEMORY_CLAIM_EVENTS)).toEqual([])
+		expect(scanMatrixCases(claims, claimCases, 'today')).toEqual([])
+		expect(scanMatrixSilent(claims, claimSubjects, 'to', 'today')).toEqual([])
+		expect(scanMatrixSilent(claims, claimSubjects, 'outcome', 'today')).toEqual([])
+		expect(scanMatrixSilent(claims, claimSubjects, 'emitted', 'today')).toEqual([])
+		expect(scanMatrixIdle(claims, claimSubjects, 'today')).toEqual([])
+		expect(scanMatrixSpoken(claims, [[/\bretracted\b/iu, ['from', 'event']]])).toEqual([])
+
+		const edgeCases = filterMatrixDistinct(await buildMemoryEdgesMatrixCases())
+		const edgeSubjects = buildMatrixSubjects({
+			from: MEMORY_EDGE_STATES,
+			event: MEMORY_EDGE_EVENTS,
+		})
+		expect(
+			scanMatrixTransitions(edges, {
+				states: MEMORY_EDGE_STATES,
+				events: MEMORY_EDGE_EVENTS,
+				initial: ['absent'],
+			}),
+		).toEqual([])
+		expect(scanMatrixUnlisted(edges, 'from', MEMORY_EDGE_STATES)).toEqual([])
+		expect(scanMatrixUnlisted(edges, 'event', MEMORY_EDGE_EVENTS)).toEqual([])
+		expect(scanMatrixCases(edges, edgeCases, 'today')).toEqual([])
+		expect(scanMatrixSilent(edges, edgeSubjects, 'to', 'today')).toEqual([])
+		expect(scanMatrixSilent(edges, edgeSubjects, 'outcome', 'today')).toEqual([])
+		expect(scanMatrixSilent(edges, edgeSubjects, 'emitted', 'today')).toEqual([])
+		expect(scanMatrixIdle(edges, edgeSubjects, 'today')).toEqual([])
+		expect(scanMatrixSpoken(edges, [[/\bReactivating\b/iu, ['from']]])).toEqual([])
+	})
+
+	it('verifies artifacts, recall, and snapshot decision matrices against live Memory operations', async () => {
+		const artifactCases = filterMatrixDistinct(await buildMemoryArtifactsMatrixCases())
+		const artifactSubjects = artifactCases.map((entry) => entry.subject)
+		expect(scanMatrixUnlisted(artifacts, 'op', MEMORY_ARTIFACT_OPS)).toEqual([])
+		expect(scanMatrixUnlisted(artifacts, 'existing', MEMORY_ARTIFACT_EXISTING)).toEqual([])
+		expect(scanMatrixUnlisted(artifacts, 'parent', MEMORY_ARTIFACT_PARENTS)).toEqual([])
+		expect(scanMatrixCases(artifacts, artifactCases, 'today')).toEqual([])
+		expect(scanMatrixSilent(artifacts, artifactSubjects, 'outcome', 'today')).toEqual([])
+		expect(scanMatrixSilent(artifacts, artifactSubjects, 'code', 'today')).toEqual([])
+		expect(scanMatrixSilent(artifacts, artifactSubjects, 'emitted', 'today')).toEqual([])
+		expect(scanMatrixIdle(artifacts, artifactSubjects, 'today')).toEqual([])
+		expect(scanMatrixSpoken(artifacts, [[/\bMISSING\b/u, ['op', 'parent']]])).toEqual([])
+
+		const recallCases = filterMatrixDistinct(await buildMemoryRecallMatrixCases())
+		const recallSubjects = recallCases.map((entry) => entry.subject)
+		expect(scanMatrixUnlisted(recall, 'subjects', MEMORY_RECALL_SUBJECTS)).toEqual([])
+		expect(scanMatrixUnlisted(recall, 'bound', MEMORY_RECALL_LIMITS)).toEqual([])
+		expect(scanMatrixUnlisted(recall, 'overflow', MEMORY_RECALL_OVERFLOWS)).toEqual([])
+		expect(scanMatrixCases(recall, recallCases, 'today')).toEqual([])
+		expect(scanMatrixSilent(recall, recallSubjects, 'outcome', 'today')).toEqual([])
+		expect(scanMatrixSilent(recall, recallSubjects, 'code', 'today')).toEqual([])
+		expect(scanMatrixSilent(recall, recallSubjects, 'reads', 'today')).toEqual([])
+		expect(scanMatrixIdle(recall, recallSubjects, 'today')).toEqual([])
+		expect(scanMatrixSpoken(recall, [[/\bLIMIT\b/u, ['bound']]])).toEqual([])
+
+		const snapshotCases = filterMatrixDistinct(await buildMemorySnapshotMatrixCases())
+		const snapshotSubjects = snapshotCases.map((entry) => entry.subject)
+		expect(scanMatrixUnlisted(snapshot, 'lifecycle', MEMORY_SNAPSHOT_LIFECYCLES)).toEqual([])
+		expect(scanMatrixUnlisted(snapshot, 'payload', MEMORY_SNAPSHOT_PAYLOADS)).toEqual([])
+		expect(scanMatrixUnlisted(snapshot, 'signal', MEMORY_SNAPSHOT_SIGNALS)).toEqual([])
+		expect(scanMatrixCases(snapshot, snapshotCases, 'today')).toEqual([])
+		expect(scanMatrixSilent(snapshot, snapshotSubjects, 'outcome', 'today')).toEqual([])
+		expect(scanMatrixSilent(snapshot, snapshotSubjects, 'code', 'today')).toEqual([])
+		expect(scanMatrixIdle(snapshot, snapshotSubjects, 'today')).toEqual([])
+		expect(
+			scanMatrixSpoken(snapshot, [[/\bSNAPSHOT\b/u, ['lifecycle', 'payload', 'signal']]]),
+		).toEqual([])
+	})
+
+	it('verifies concurrency transitions, drives live StateScenarios, and checks @orkestrel/interpret contraction', async () => {
+		const concurrencyCases = filterMatrixDistinct(await buildMemoryConcurrencyMatrixCases())
+		const concurrencySubjects = buildMatrixSubjects({
+			from: MEMORY_CONCURRENCY_STATES,
+			event: MEMORY_CONCURRENCY_EVENTS,
+		})
+		expect(
+			scanMatrixTransitions(concurrency, {
+				states: MEMORY_CONCURRENCY_STATES,
+				events: MEMORY_CONCURRENCY_EVENTS,
+				initial: ['pendingSnapshot'],
+				terminal: ['destroyed'],
+			}),
+		).toEqual([])
+		expect(scanMatrixUnlisted(concurrency, 'from', MEMORY_CONCURRENCY_STATES)).toEqual([])
+		expect(scanMatrixUnlisted(concurrency, 'event', MEMORY_CONCURRENCY_EVENTS)).toEqual([])
+		expect(scanMatrixCases(concurrency, concurrencyCases, 'today')).toEqual([])
+		expect(scanMatrixSilent(concurrency, concurrencySubjects, 'to', 'today')).toEqual([])
+		expect(scanMatrixSilent(concurrency, concurrencySubjects, 'outcome', 'today')).toEqual([])
+		expect(scanMatrixSilent(concurrency, concurrencySubjects, 'code', 'today')).toEqual([])
+		expect(scanMatrixIdle(concurrency, concurrencySubjects, 'today')).toEqual([])
+		expect(scanMatrixSpoken(concurrency, [[/\bDESTROYED\b/u, ['from']]])).toEqual([])
+
+		await executeScenarios(buildMemoryConcurrencyScenarios(), createMemoryConcurrencyContext)
+
+		const contractionCases = filterMatrixDistinct(await buildMemoryContractionMatrixCases())
+		const contractionSubjects = buildMatrixSubjects({
+			reason: MEMORY_CONTRACTION_REFUSALS,
+			claim: MEMORY_CONTRACTION_CLAIMS,
+		})
+		expect(scanMatrixUnlisted(contraction, 'reason', MEMORY_CONTRACTION_REFUSALS)).toEqual([])
+		expect(scanMatrixUnlisted(contraction, 'claim', MEMORY_CONTRACTION_CLAIMS)).toEqual([])
+		expect(scanMatrixCases(contraction, contractionCases, 'today')).toEqual([])
+		expect(scanMatrixSilent(contraction, contractionSubjects, 'contested', 'today')).toEqual([])
+		expect(scanMatrixSilent(contraction, contractionSubjects, 'action', 'today')).toEqual([])
+		expect(scanMatrixSilent(contraction, contractionSubjects, 'emitted', 'today')).toEqual([])
+		expect(scanMatrixIdle(contraction, contractionSubjects, 'today')).toEqual([])
+		expect(scanMatrixSpoken(contraction, [[/\bUnanchored\b/iu, ['reason']]])).toEqual([])
+	})
+
+	it('catches planted faults across structure, completeness, transitions, cases, and prose grounding', async () => {
+		const claimCases = filterMatrixDistinct(await buildMemoryClaimsMatrixCases())
+		const droppedClaim = dropMatrixRow(claims, 'claims-6')
+		expect(scanMatrixCases(droppedClaim, claimCases, 'today').length).toBeGreaterThan(0)
+		expect(
+			scanMatrixTransitions(
+				filterMatrixRows(claims, (row) => row.id !== 'claims-6'),
+				{
+					states: MEMORY_CLAIM_STATES,
+					events: MEMORY_CLAIM_EVENTS,
+					initial: ['absent'],
+					terminal: ['superseded', 'retracted'],
+				},
+			).length,
+		).toBeGreaterThan(0)
+
+		const conflicted = appendMatrixConflict(edges, 'edges-1', 'emitted', 'absent')
+		expect(scanMatrix(conflicted).some((finding) => finding.rule === 'conflict')).toBe(true)
+
+		const wrongOutcome = replaceMatrixOutcome(snapshot, 'snapshot-5', 'code', 'VALUE')
+		expect(
+			scanMatrixCases(wrongOutcome, await buildMemorySnapshotMatrixCases(), 'today').length,
+		).toBeGreaterThan(0)
+
+		const ungrounded = replaceMatrixWhy(
+			replaceMatrixRow(contraction, 'contraction-13', (row) => ({
+				...row,
+				checks: row.checks.filter((check) => check.field !== 'reason'),
+			})),
+			'contraction-13',
+			'Unanchored refusal leaves held claims active.',
+		)
+		expect(scanMatrixSpoken(ungrounded, [[/\bUnanchored\b/iu, ['reason']]]).length).toBeGreaterThan(
+			0,
+		)
+	})
+})
