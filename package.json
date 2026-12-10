@@ -1,6 +1,6 @@
 {
 	"name": "@orkestrel/memory",
-	"version": "0.0.2",
+	"version": "0.0.3",
 	"description": "Relational episodic, claim, edge, and versioned artifact memory over pluggable @orkestrel/database drivers with AGM belief contraction. Part of the @orkestrel line.",
 	"keywords": [
 		"agent",
