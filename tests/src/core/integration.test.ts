@@ -52,9 +52,9 @@ describe('memory cross-driver integration', () => {
 		})
 	})
 
-	it('dedups a re-add of the latest v0.0.2 version, removes it, and never reissues a removed version', async () => {
+	it('returns the latest v0.0.2 version on a repeat add, removes it, and never reissues a removed version', async () => {
 		const check = await runMemorySQLiteUpgradeCheck()
-		expect(check.dedup).toEqual({ version: 3, valid: true })
+		expect(check.repeat).toEqual({ version: 3, valid: true })
 		expect(check.removed).toBe(true)
 		expect(check.reissued).toBe(4)
 		expect(check.after).toEqual({

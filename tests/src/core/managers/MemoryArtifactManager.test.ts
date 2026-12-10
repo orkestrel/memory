@@ -19,14 +19,14 @@ describe('memory artifact manager', () => {
 			hash: 'h1',
 			payload: { step: 1 },
 		})
-		const dup = await memory.artifacts.add({
+		const same = await memory.artifacts.add({
 			category: 'recipe',
 			name: 'auto',
 			hash: 'h1',
 			payload: { step: 1 },
 		})
 		expect(v1.version).toBe(1)
-		expect(dup.id).toBe(v1.id)
+		expect(same.id).toBe(v1.id)
 		const v2 = await memory.artifacts.add({
 			category: 'recipe',
 			name: 'auto',
@@ -51,14 +51,14 @@ describe('memory artifact manager', () => {
 		await memory.destroy()
 	})
 
-	it('never reuses a removed version and leaves the watermark unchanged on a dedup hit', async () => {
+	it('never reuses a removed version and leaves the watermark unchanged on a repeat add', async () => {
 		const memory = createMemory()
 		const pair = { category: 'recipe', name: 'auto' }
 		const input = { ...pair, hash: 'h1', payload: { step: 1 } }
 		const v1 = await memory.artifacts.add(input)
 		expect((await memory.snapshot()).watermarks).toEqual([{ ...pair, version: 1 }])
-		const dup = await memory.artifacts.add(input)
-		expect(dup.id).toBe(v1.id)
+		const same = await memory.artifacts.add(input)
+		expect(same.id).toBe(v1.id)
 		expect((await memory.snapshot()).watermarks).toEqual([{ ...pair, version: 1 }])
 
 		expect(await memory.artifacts.remove(pair)).toBe(true)
@@ -74,6 +74,34 @@ describe('memory artifact manager', () => {
 		expect(await memory.artifacts.remove({ ...pair, version: 3 })).toBe(true)
 		const v4 = await memory.artifacts.add({ ...pair, hash: 'h4', payload: { step: 4 } })
 		expect(v4.version).toBe(4)
+		await memory.destroy()
+	})
+
+	it('issues the highest version plus one after removing a version that is not the highest', async () => {
+		const memory = createMemory()
+		const pair = { category: 'recipe', name: 'auto' }
+		await memory.artifacts.add({ ...pair, hash: 'h1', payload: { step: 1 } })
+		await memory.artifacts.add({ ...pair, hash: 'h2', payload: { step: 2 } })
+		const v3 = await memory.artifacts.add({ ...pair, hash: 'h3', payload: { step: 3 } })
+		expect(await memory.artifacts.remove({ ...pair, version: 1 })).toBe(true)
+		expect((await memory.snapshot()).watermarks).toEqual([{ ...pair, version: 3 }])
+		const next = await memory.artifacts.add({ ...pair, hash: 'h4', payload: { step: 4 } })
+		expect(v3.version).toBe(3)
+		expect(next.version).toBe(4)
+		expect((await memory.artifacts.artifacts()).map((entry) => entry.version)).toEqual([2, 3, 4])
+		await memory.destroy()
+	})
+
+	it('never reuses the version of a removed highest artifact on the next add', async () => {
+		const memory = createMemory()
+		const pair = { category: 'recipe', name: 'auto' }
+		await memory.artifacts.add({ ...pair, hash: 'h1', payload: { step: 1 } })
+		const v2 = await memory.artifacts.add({ ...pair, hash: 'h2', payload: { step: 2 } })
+		expect(await memory.artifacts.remove({ ...pair, version: v2.version })).toBe(true)
+		expect((await memory.snapshot()).watermarks).toEqual([{ ...pair, version: 2 }])
+		const next = await memory.artifacts.add({ ...pair, hash: 'h3', payload: { step: 3 } })
+		expect(next.version).toBe(3)
+		expect(await memory.artifacts.artifact({ ...pair, version: 2 })).toBeUndefined()
 		await memory.destroy()
 	})
 

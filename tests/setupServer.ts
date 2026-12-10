@@ -114,7 +114,8 @@ async function writeMemoryLegacyJSON(path: string): Promise<void> {
 
 /**
  * Reports whether `snapshot` passes `isMemorySnapshot`, which watermarks it carries, and whether both
- * `createMemory({ snapshot })` hydration and `restore(snapshot)` accept it and reproduce its watermarks.
+ * `createMemory({ snapshot })` hydration and `restore(snapshot)` accept it and reproduce every table
+ * (artifacts, claims, edges, episodes, supports, grounds) and its watermarks.
  */
 async function checkMemorySnapshot(snapshot: MemorySnapshot): Promise<{
 	readonly valid: boolean
@@ -125,13 +126,13 @@ async function checkMemorySnapshot(snapshot: MemorySnapshot): Promise<{
 	const target = createMemory()
 	try {
 		await target.restore(snapshot)
-		const expected = JSON.stringify(snapshot.watermarks)
-		const hydratedWatermarks = JSON.stringify((await hydrated.snapshot()).watermarks)
-		const restoredWatermarks = JSON.stringify((await target.snapshot()).watermarks)
+		const expected = JSON.stringify(snapshot)
+		const hydratedSnapshot = JSON.stringify(await hydrated.snapshot())
+		const restoredSnapshot = JSON.stringify(await target.snapshot())
 		return {
 			valid: isMemorySnapshot(snapshot),
 			watermarks: snapshot.watermarks,
-			restored: hydratedWatermarks === expected && restoredWatermarks === expected,
+			restored: hydratedSnapshot === expected && restoredSnapshot === expected,
 		}
 	} finally {
 		await hydrated.destroy()
@@ -142,14 +143,14 @@ async function checkMemorySnapshot(snapshot: MemorySnapshot): Promise<{
 /**
  * Opens a real v0.0.2 six-table `SQLiteDriver` file under the seven-table schema and proves, through
  * `isMemorySnapshot`, hydration, and `restore`, that its snapshot stays valid before any write
- * (`before`), after a non-latest `remove` (`mid`), after a dedup re-add of the latest version
- * (`dedup`), and after removing the latest version and adding a new payload (`after`).
+ * (`before`), after a non-latest `remove` (`mid`), after a repeat add of the latest version
+ * (`repeat`), and after removing the latest version and adding a new payload (`after`).
  */
 export async function runMemorySQLiteUpgradeCheck(): Promise<{
 	readonly opened: readonly number[]
 	readonly before: Awaited<ReturnType<typeof checkMemorySnapshot>>
 	readonly mid: Awaited<ReturnType<typeof checkMemorySnapshot>>
-	readonly dedup: { readonly version: number; readonly valid: boolean }
+	readonly repeat: { readonly version: number; readonly valid: boolean }
 	readonly removed: boolean
 	readonly reissued: number
 	readonly after: Awaited<ReturnType<typeof checkMemorySnapshot>>
@@ -170,7 +171,7 @@ export async function runMemorySQLiteUpgradeCheck(): Promise<{
 				hash: 'legacy-3',
 				payload: { version: 3 },
 			})
-			const dedup = { version: same.version, valid: isMemorySnapshot(await memory.snapshot()) }
+			const repeat = { version: same.version, valid: isMemorySnapshot(await memory.snapshot()) }
 			const removed = await memory.artifacts.remove({
 				category: 'recipe',
 				name: 'auto',
@@ -183,7 +184,7 @@ export async function runMemorySQLiteUpgradeCheck(): Promise<{
 				payload: { version: 4 },
 			})
 			const after = await checkMemorySnapshot(await memory.snapshot())
-			return { opened, before, mid, dedup, removed, reissued: reissued.version, after }
+			return { opened, before, mid, repeat, removed, reissued: reissued.version, after }
 		} finally {
 			await memory.destroy()
 		}

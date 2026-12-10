@@ -244,40 +244,13 @@ export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
 			const watermarks = tx.table('watermarks')
 			const watermarkId = JSON.stringify([target.category, target.name])
 			const watermark = await watermarks.get(watermarkId)
-			const highest =
-				watermark === undefined && key.version !== undefined
-					? ((
-							await table.records(
-								{
-									conditions: [
-										{
-											column: 'category',
-											operator: 'equals',
-											values: [target.category],
-											connector: 'and',
-										},
-										{
-											column: 'name',
-											operator: 'equals',
-											values: [target.name],
-											connector: 'and',
-										},
-									],
-									order: [{ column: 'version', direction: 'descending' }],
-									limit: 1,
-								},
-								opOptions,
-							)
-						)[0]?.version ?? target.version)
-					: target.version
-			const floor = Math.max(target.version, highest)
-			if (watermark === undefined || watermark.version < floor) {
+			if (watermark === undefined || watermark.version < target.version) {
 				await watermarks.set(
 					{
 						id: watermarkId,
 						category: target.category,
 						name: target.name,
-						version: floor,
+						version: target.version,
 					},
 					opOptions,
 				)
