@@ -143,6 +143,62 @@ describe('memory claim manager', () => {
 		await memory.destroy()
 	})
 
+	it('keeps the incumbent held in recall.claims beside the contested newcomer while recallToSubject drops only the contested field', async () => {
+		const memory = createMemory()
+		const incumbent = await memory.claims.add({ subject: 'alice', field: 'tier', value: 'silver' })
+		const undisputed = await memory.claims.add({ subject: 'alice', field: 'region', value: 'east' })
+		const newcomer = await memory.claims.add({ subject: 'alice', field: 'tier', value: 'gold' })
+		expect(incumbent.status).toBe('held')
+		expect(newcomer.status).toBe('contested')
+		expect(newcomer.predecessor).toBe(incumbent.id)
+		const recall = await memory.recall({ subjects: ['alice'] })
+		expect(recall.claims.map((claim) => claim.id).sort()).toEqual(
+			[incumbent.id, undisputed.id].sort(),
+		)
+		expect(recall.claims.find((claim) => claim.id === incumbent.id)?.status).toBe('held')
+		expect(recall.contested.map((claim) => claim.id)).toEqual([newcomer.id])
+		expect(recall.contested[0]?.predecessor).toBe(incumbent.id)
+		expect(recall.partial).toEqual([])
+		expect(recall.truncated).toBe(false)
+		expect(recallToSubject(recall, 'alice')).toEqual({ region: 'east' })
+		await memory.destroy()
+	})
+
+	it('supersedes a seen field, rejects an unseen field with MISSING without mutating the seen field, and establishes the unseen field through add', async () => {
+		const memory = createMemory()
+		const ep = await memory.episodes.add({ session: 's1', category: 'turn', payload: {} })
+		const seen = await memory.claims.add({ subject: 'alice', field: 'tier', value: 'silver' })
+		const revised = await memory.claims.supersede({
+			subject: 'alice',
+			field: 'tier',
+			value: 'gold',
+			episode: ep.id,
+		})
+		expect(revised.status).toBe('held')
+		expect(revised.predecessor).toBe(seen.id)
+		await expectMemoryErrorCode(
+			() =>
+				memory.claims.supersede({
+					subject: 'alice',
+					field: 'region',
+					value: 'west',
+					episode: ep.id,
+				}),
+			'MISSING',
+		)
+		expect((await memory.claims.claim(revised.id))?.status).toBe('held')
+		expect(
+			(await memory.claims.claims({ subject: 'alice' })).map((claim) => claim.id).sort(),
+		).toEqual([seen.id, revised.id].sort())
+		const region = await memory.claims.add({ subject: 'alice', field: 'region', value: 'west' })
+		expect(region.status).toBe('held')
+		expect(recallToSubject(await memory.recall({ subjects: ['alice'] }), 'alice')).toEqual({
+			tier: 'gold',
+			region: 'west',
+		})
+		await memory.destroy()
+	})
+
 	it('keeps canonical-equal repeats idempotent when reusing an existing grounding episode', async () => {
 		const memory = createMemory()
 		const ep = await memory.episodes.add({ session: 's1', category: 'turn', payload: {} })

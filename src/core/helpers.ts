@@ -76,6 +76,11 @@ export function encodeMemoryField(field: FieldPath): string {
 /**
  * Projects undisputed held claims for `subject` inside a {@link MemoryRecall} onto a plain subject record.
  *
+ * @remarks
+ * A field appearing in `recall.contested` is omitted from the returned object even though its
+ * incumbent may remain `'held'` in `recall.claims`; unrelated undisputed fields stay. A subject listed
+ * in `recall.partial` throws `MemoryError('LIMIT')` because its claims are incomplete.
+ *
  * @param recall - Deeply frozen recall output
  * @param subject - Subject identifier whose undisputed held claims populate the returned record
  * @returns Plain nested object holding resolved claim values for `subject`

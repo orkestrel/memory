@@ -249,7 +249,18 @@ export interface MemoryRecallQuery extends OperationOptions {
 	readonly limit?: number
 }
 
-/** Holds deeply frozen held claims, contested claims, and edges recalled for a set of subjects. */
+/**
+ * Holds deeply frozen held claims, contested claims, and edges recalled for a set of subjects.
+ *
+ * @remarks
+ * A conflicting `claims.add()` leaves the incumbent intact, where the incumbent is the `'held'`
+ * claim or, when no `'held'` claim remains, the earliest active `'contested'` claim. The differing
+ * newcomer enters `contested` with `predecessor` set to the incumbent id. While the incumbent is
+ * `'held'`, the field appears in both `claims` and `contested`; once every `'held'` claim on the
+ * field is retracted, only `contested` carries it. A caller reading `claims` directly MUST also
+ * inspect `contested`, `partial`, and `truncated`, or project through `recallToSubject`, which
+ * omits every contested field from its result.
+ */
 export interface MemoryRecall {
 	readonly subjects: readonly string[]
 	readonly claims: readonly MemoryClaim[]
@@ -427,6 +438,16 @@ export interface MemoryClaimManagerInterface {
 	/**
 	 * Records a claim over any existing active claims on `(subject, field)`, corroborating matching values or holding conflicting additions as `'contested'`.
 	 *
+	 * @remarks
+	 * A conflicting addition never overwrites: the incumbent (the `'held'` claim, or the earliest
+	 * active `'contested'` claim when no `'held'` claim remains) stays intact and the returned
+	 * newcomer is `'contested'` with `predecessor` set to the incumbent id. While the incumbent is
+	 * `'held'`, `recall().claims` lists it and `recall().contested` lists the newcomer; when only
+	 * `'contested'` claims remain, `recall().contested` alone carries the field. A caller MUST
+	 * inspect both lists (plus `partial` and `truncated`) or project through `recallToSubject`,
+	 * which omits the contested field. This method establishes a field with no active claim as
+	 * `'held'`; use it, not `supersede()`, for a field the subject has not yet seen.
+	 *
 	 * @param input - Subject, field path, JSON value, optional confidence, and optional episode id
 	 * @param options - Optional abort signal
 	 * @returns The held or contested claim record
@@ -434,6 +455,13 @@ export interface MemoryClaimManagerInterface {
 	add(input: MemoryClaimInput, options?: OperationOptions): Promise<MemoryClaim>
 	/**
 	 * Replaces every active (`'held'` and `'contested'`) claim on `(subject, field)` with one grounded `'held'` revision.
+	 *
+	 * @remarks
+	 * A revision requires an existing active claim on the field and throws `MemoryError('MISSING')`
+	 * on a non-overlapping unseen field without mutating any other field. The overlap refusal runs
+	 * first, so an unseen path that is an ancestor or descendant of an active path throws
+	 * `MemoryError('VALUE')` instead. A caller applying mixed updates MUST call `add()` on unseen
+	 * fields and `supersede()` only on fields holding an active (`'held'` or `'contested'`) claim.
 	 *
 	 * @param input - Subject, field path, JSON value, optional confidence, and required episode id
 	 * @param options - Optional abort signal
@@ -550,6 +578,13 @@ export interface MemoryInterface {
 	/**
 	 * Recalls held claims, contested claims, and held edges per subject in `query.subjects`.
 	 *
+	 * @remarks
+	 * A field under dispute appears in both lists while its incumbent is `'held'`: the incumbent
+	 * stays in `claims` and the differing newcomer sits in `contested`. When every `'held'` claim on
+	 * the field was retracted, only `contested` carries it. A caller reading `claims` directly MUST
+	 * also inspect `contested`, `partial`, and `truncated`, or project through `recallToSubject`,
+	 * which omits every contested field.
+	 *
 	 * @param query - Subject ids, per-subject cap, and optional abort signal
 	 * @returns Deeply frozen claims, contested claims, incident held edges, partial subjects, and truncation flag
 	 */
@@ -567,6 +602,17 @@ export interface MemoryInterface {
 	forget(subject: string, options?: MemoryForgetOptions): Promise<void>
 	/**
 	 * Executes episodes, artifacts, claims, revisions, and edges atomically inside one transaction.
+	 *
+	 * @remarks
+	 * A revision requires an existing active claim on its field. A revision on a non-overlapping
+	 * unseen field rejects the whole commit with `MemoryError('MISSING')` and rolls back every
+	 * episode, artifact, claim, revision, and edge in the batch; an unseen path that overlaps an
+	 * active path throws `MemoryError('VALUE')` first, with the same rollback. A caller extending a
+	 * subject with new fields MUST put those fields in `claims` and only fields with an active
+	 * (`'held'` or `'contested'`) claim in `revisions`. A conflicting entry in `claims` leaves the
+	 * incumbent intact (the `'held'` claim, or the earliest active `'contested'` claim when no
+	 * `'held'` claim remains) and records the newcomer as `'contested'`, so read the result through
+	 * `recall()` with both lists in mind.
 	 *
 	 * @param input - Optional ordered lists of writes and revisions to commit together
 	 * @param options - Optional abort signal
@@ -661,7 +707,15 @@ export interface MemoryStoreInterface {
 		options: OperationOptions | undefined,
 		defer: (action: () => void) => void,
 	): Promise<MemoryClaim>
-	/** Replaces every active claim on a field with one grounded revision inside an active transaction. */
+	/**
+	 * Replaces every active claim on a field with one grounded revision inside an active transaction.
+	 *
+	 * @remarks
+	 * Throws `MemoryError('MISSING')` when a non-overlapping field has no active (`'held'` or
+	 * `'contested'`) claim; an unseen path overlapping an active path throws `MemoryError('VALUE')`
+	 * first. Inside `Memory.commit()` either rejection rolls back the entire batch, so a caller MUST
+	 * route unseen fields through `claim()` and only seen fields through this method.
+	 */
 	supersede(
 		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
 		input: MemoryRevisionInput,

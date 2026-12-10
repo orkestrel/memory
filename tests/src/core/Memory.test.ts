@@ -449,6 +449,48 @@ describe('memory facade', () => {
 		await memory.destroy()
 	})
 
+	it('rejects a commit revision on an unseen field with MISSING and rolls back every write in the batch', async () => {
+		const emitted: string[] = []
+		const memory = createMemory({
+			episodes: { on: { add: (id) => emitted.push(`ep:${id}`) } },
+			artifacts: { on: { add: (id) => emitted.push(`art:${id}`) } },
+			claims: {
+				on: {
+					add: (id) => emitted.push(`claim:${id}`),
+					supersede: (id, pred) => emitted.push(`claim:sup:${id}:${pred}`),
+				},
+			},
+		})
+		const seen = await memory.claims.add({ subject: 'alice', field: 'age', value: 29 })
+		emitted.length = 0
+		await expectMemoryErrorCode(
+			() =>
+				memory.commit({
+					episodes: [{ id: 'ep-guard', session: 's1', category: 'intake', payload: { turn: 1 } }],
+					artifacts: [{ category: 'recipe', name: 'plan', hash: 'h1', payload: { step: 1 } }],
+					claims: [{ subject: 'alice', field: 'tier', value: 'gold' }],
+					revisions: [
+						{ subject: 'alice', field: 'age', value: 30, episode: 'ep-guard' },
+						{ subject: 'alice', field: 'region', value: 'west', episode: 'ep-guard' },
+					],
+				}),
+			'MISSING',
+		)
+		expect(emitted).toEqual([])
+		expect(await memory.episodes.episode('ep-guard')).toBeUndefined()
+		expect(await memory.episodes.episodes()).toEqual([])
+		expect(await memory.artifacts.artifacts()).toEqual([])
+		expect((await memory.claims.claims({ subject: 'alice' })).map((claim) => claim.id)).toEqual([
+			seen.id,
+		])
+		expect((await memory.claims.claim(seen.id))?.status).toBe('held')
+		expect((await memory.claims.claim(seen.id))?.value).toBe(29)
+		expect(recallToSubject(await memory.recall({ subjects: ['alice'] }), 'alice')).toEqual({
+			age: 29,
+		})
+		await memory.destroy()
+	})
+
 	it('refuses non-empty constructor snapshot hydration cleanly and clones inputs synchronously before queuing', async () => {
 		const fixture = createMemoryDeepSnapshotFixture()
 		const sharedDriver = createInMemoryDriver()
