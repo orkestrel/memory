@@ -1910,3 +1910,125 @@ export function createMemoryFailingInsertDriver(
 ): DriverInterface {
 	return new MemoryFailingInsertDriver(inner, failTable, failWhen, buildError)
 }
+
+/** Hooks fired after matching driver `insert` or `clear` operations resolve. */
+export interface MemoryDriverHookOptions {
+	readonly insertTable?: string
+	readonly onInsert?: () => void
+	readonly clearTable?: string
+	readonly onClear?: () => void
+	readonly when?: () => boolean
+}
+
+class MemoryHookedDriver implements DriverInterface {
+	readonly #inner: DriverInterface
+	readonly #hooks: MemoryDriverHookOptions
+
+	constructor(inner: DriverInterface, hooks: MemoryDriverHookOptions) {
+		this.#inner = inner
+		this.#hooks = hooks
+	}
+
+	open(schema: readonly TableSchema[]): Promise<void> {
+		return this.#inner.open(schema)
+	}
+
+	close(): Promise<void> {
+		return this.#inner.close()
+	}
+
+	read(table: string, key: Key): Promise<Row | undefined>
+	read(table: string, keys: readonly Key[]): Promise<ReadonlyArray<Row | undefined>>
+	read(
+		table: string,
+		keys: Key | readonly Key[],
+	): Promise<Row | undefined> | Promise<ReadonlyArray<Row | undefined>> {
+		return isArray(keys) ? this.#inner.read(table, keys) : this.#inner.read(table, keys)
+	}
+
+	write(
+		table: string,
+		keys: readonly Key[],
+		rows: readonly Row[],
+		options?: OperationOptions,
+	): Promise<void>
+	write(table: string, key: Key, row: Row, options?: OperationOptions): Promise<void>
+	write(
+		table: string,
+		keys: Key | readonly Key[],
+		rows: Row | readonly Row[],
+		options?: OperationOptions,
+	): Promise<void> {
+		return isArray(keys) && isArray(rows)
+			? this.#inner.write(table, keys, rows, options)
+			: !isArray(keys) && !isArray(rows)
+				? this.#inner.write(table, keys, rows, options)
+				: Promise.reject(new Error('Invalid write overload'))
+	}
+
+	insert(
+		table: string,
+		keys: readonly Key[],
+		rows: readonly Row[],
+		options?: OperationOptions,
+	): Promise<void>
+	insert(table: string, key: Key, row: Row, options?: OperationOptions): Promise<void>
+	insert(
+		table: string,
+		keys: Key | readonly Key[],
+		rows: Row | readonly Row[],
+		options?: OperationOptions,
+	): Promise<void> {
+		const operation =
+			isArray(keys) && isArray(rows)
+				? this.#inner.insert(table, keys, rows, options)
+				: !isArray(keys) && !isArray(rows)
+					? this.#inner.insert(table, keys, rows, options)
+					: Promise.reject(new Error('Invalid insert overload'))
+		return operation.then(() => {
+			if (table === this.#hooks.insertTable && (this.#hooks.when?.() ?? true)) {
+				this.#hooks.onInsert?.()
+			}
+		})
+	}
+
+	delete(table: string, key: Key, options?: OperationOptions): Promise<boolean>
+	delete(
+		table: string,
+		keys: readonly Key[],
+		options?: OperationOptions,
+	): Promise<readonly boolean[]>
+	delete(
+		table: string,
+		keys: Key | readonly Key[],
+		options?: OperationOptions,
+	): Promise<boolean> | Promise<readonly boolean[]> {
+		return isArray(keys)
+			? this.#inner.delete(table, keys, options)
+			: this.#inner.delete(table, keys, options)
+	}
+
+	keys(table: string): Promise<readonly Key[]> {
+		return this.#inner.keys(table)
+	}
+
+	scan(table: string): AsyncIterable<Row> {
+		return this.#inner.scan(table)
+	}
+
+	clear(table: string): Promise<void> {
+		return this.#inner.clear(table).then(() => {
+			if (table === this.#hooks.clearTable && (this.#hooks.when?.() ?? true)) {
+				this.#hooks.onClear?.()
+			}
+		})
+	}
+}
+
+/** Wraps an inner driver so callbacks run deterministically after matching `insert` or `clear` operations. */
+export function createMemoryHookedDriver(
+	inner: DriverInterface,
+	hooks: MemoryDriverHookOptions,
+): DriverInterface {
+	return new MemoryHookedDriver(inner, hooks)
+}

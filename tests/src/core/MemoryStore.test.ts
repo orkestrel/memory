@@ -1,9 +1,11 @@
+import type { MemoryInterface } from '@src/core'
 import { createDatabase, createInMemoryDriver, DatabaseError } from '@orkestrel/database'
 import { createMemory, MEMORY_INDEXES, MEMORY_TABLES, MemoryStore } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	createMemoryDeepSnapshotFixture,
 	createMemoryFailingInsertDriver,
+	createMemoryHookedDriver,
 	expectMemoryErrorCode,
 	runMemoryReentrantEmitterCheck,
 	runMemoryRollbackCheck,
@@ -257,5 +259,91 @@ describe('memory store coordinator', () => {
 			await directStore.execute(async (db) => (await db.table('claims').records()).length),
 		).toBe(0)
 		await directStore.destroy(() => undefined)
+	})
+
+	it('stops flushing remaining deferred events once a listener destroys memory', async () => {
+		const seen: string[] = []
+		const trigger: { target?: MemoryInterface } = {}
+		const memory = createMemory({
+			claims: {
+				on: {
+					retract: (id) => {
+						seen.push(`claim:${id}`)
+						void trigger.target?.destroy()
+					},
+				},
+			},
+			edges: {
+				on: {
+					retract: (id) => {
+						seen.push(`edge:${id}`)
+					},
+				},
+			},
+		})
+		trigger.target = memory
+		await memory.claims.add({ subject: 'alice', field: 'role', value: 'lead' })
+		await memory.claims.add({ subject: 'alice', field: 'city', value: 'Boston' })
+		await memory.edges.add({ source: 'alice', label: 'knows', target: 'bob' })
+		await memory.forget('alice')
+		await memory.destroy()
+		expect(seen).toHaveLength(1)
+	})
+
+	it('rejects with DESTROYED and skips work when destroy fires mid-hydration', async () => {
+		const inner = createInMemoryDriver()
+		const trigger: { target?: MemoryInterface } = {}
+		const driver = createMemoryHookedDriver(inner, {
+			insertTable: 'watermarks',
+			onInsert: () => {
+				void trigger.target?.destroy()
+			},
+		})
+		const memory = createMemory({ driver, snapshot: createMemoryDeepSnapshotFixture() })
+		trigger.target = memory
+		await expectMemoryErrorCode(
+			() => memory.episodes.add({ session: 's-late', category: 'late', payload: {} }),
+			'DESTROYED',
+		)
+		await memory.destroy()
+		expect(await inner.keys('episodes')).toHaveLength(1)
+	})
+
+	it('rejects with ABORT when the operation signal aborts mid-hydration', async () => {
+		const inner = createInMemoryDriver()
+		const controller = new AbortController()
+		const driver = createMemoryHookedDriver(inner, {
+			insertTable: 'watermarks',
+			onInsert: () => controller.abort('mid-hydrate'),
+		})
+		const memory = createMemory({ driver, snapshot: createMemoryDeepSnapshotFixture() })
+		const error = await expectMemoryErrorCode(
+			() => memory.recall({ subjects: [], signal: controller.signal }),
+			'ABORT',
+		)
+		expect(error.code).toBe('ABORT')
+		await memory.destroy()
+	})
+
+	it('aborts clear between table clears and rolls back already cleared tables', async () => {
+		const inner = createInMemoryDriver()
+		const controller = new AbortController()
+		const armed = { active: false }
+		const driver = createMemoryHookedDriver(inner, {
+			clearTable: 'grounds',
+			when: () => armed.active,
+			onClear: () => controller.abort('mid-clear'),
+		})
+		const memory = createMemory({ driver })
+		await memory.restore(createMemoryDeepSnapshotFixture())
+		armed.active = true
+		await expectMemoryErrorCode(() => memory.clear({ signal: controller.signal }), 'ABORT')
+		armed.active = false
+		const preserved = await memory.snapshot()
+		expect(preserved.grounds).toHaveLength(1)
+		expect(preserved.claims).toHaveLength(3)
+		expect(preserved.episodes).toHaveLength(1)
+		expect(preserved.watermarks).toHaveLength(1)
+		await memory.destroy()
 	})
 })

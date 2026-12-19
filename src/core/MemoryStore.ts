@@ -634,7 +634,7 @@ export class MemoryStore implements MemoryStoreInterface {
 	async empty(options?: OperationOptions): Promise<void> {
 		this.alive()
 		const resolved = this.options(options)
-		await this.#transact((storage) => this.#empty(storage), resolved, true)
+		await this.#transact((storage) => this.#empty(storage, resolved), resolved, true)
 	}
 
 	destroy(teardown: () => void): Promise<void> {
@@ -703,7 +703,7 @@ export class MemoryStore implements MemoryStoreInterface {
 		snapshot: MemorySnapshot,
 		options?: OperationOptions,
 	): Promise<void> {
-		await this.#empty(storage)
+		await this.#empty(storage, options)
 		if (snapshot.artifacts.length > 0) {
 			await storage.table('artifacts').add(
 				snapshot.artifacts.map((entry) => ({
@@ -801,14 +801,24 @@ export class MemoryStore implements MemoryStoreInterface {
 		if (maxSeeded > this.#lastTime) this.#lastTime = maxSeeded
 	}
 
-	async #empty(storage: DatabaseStorageInterface<typeof MEMORY_TABLES>): Promise<void> {
-		await storage.table('grounds').clear()
-		await storage.table('supports').clear()
-		await storage.table('episodes').clear()
-		await storage.table('edges').clear()
-		await storage.table('claims').clear()
-		await storage.table('artifacts').clear()
-		await storage.table('watermarks').clear()
+	async #empty(
+		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		options?: OperationOptions,
+	): Promise<void> {
+		const tables: ReadonlyArray<keyof typeof MEMORY_TABLES> = [
+			'grounds',
+			'supports',
+			'episodes',
+			'edges',
+			'claims',
+			'artifacts',
+			'watermarks',
+		]
+		for (const name of tables) {
+			this.check(options?.signal)
+			await storage.table(name).clear()
+		}
+		this.check(options?.signal)
 	}
 
 	async #activeClaimsOnSubject(
@@ -853,7 +863,11 @@ export class MemoryStore implements MemoryStoreInterface {
 		try {
 			this.alive()
 			this.check(options?.signal)
-			if (!skipSeed) await this.#hydrate(options)
+			if (!skipSeed) {
+				await this.#hydrate(options)
+				this.alive()
+				this.check(options?.signal)
+			}
 			const result = await work(this.#database, (action) => {
 				pending.push(action)
 			})
@@ -864,8 +878,9 @@ export class MemoryStore implements MemoryStoreInterface {
 			throw this.#translate(error)
 		} finally {
 			release()
-			if (!this.#destroyed) {
-				for (const action of pending) action()
+			for (const action of pending) {
+				if (this.#destroyed) break
+				action()
 			}
 		}
 	}
