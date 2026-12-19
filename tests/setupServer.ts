@@ -1,6 +1,7 @@
 // Server-only test helpers — SQLite, JSON, Chromium IndexedDB proofs, and matrix paths.
 
 import type { MemoryInterface, MemorySnapshot, MemoryWatermark } from '@src/core'
+import type { TLACase } from '@orkestrel/test'
 import type { DistributionStage } from './setupDistribution.js'
 import { createBrowser } from '@orkestrel/browser/server'
 import { isRecord, parseJSON } from '@orkestrel/contract'
@@ -37,6 +38,88 @@ export const MEMORY_MATRICES_DIRECTORY = join(
 	'fixtures',
 	'matrices',
 )
+
+/** Locates the directory holding tracked bounded TLA-ts concurrency specifications. */
+export const MEMORY_TLA_DIRECTORY = join(MEMORY_WORKSPACE_ROOT, 'tests', 'fixtures', 'tla')
+
+/** Lists every tracked TLA-ts specification with its invariants, state budget, and negative controls. */
+export const MEMORY_TLA_CASES: readonly TLACase[] = Object.freeze([
+	Object.freeze({
+		name: 'memoryEmptyAbort',
+		subjects: Object.freeze(['src/core/MemoryStore.ts']),
+		deadlock: false,
+		invariants: Object.freeze(['noCommitWhenAbortedMidEmpty', 'rollbackRestoresOnAbort']),
+		states: 12,
+		controls: Object.freeze([
+			Object.freeze({
+				target: 'noCommitWhenAbortedMidEmpty',
+				from: "if (state.aborted === 'yes') return\n\tstate.cleared = 2",
+				to: 'state.cleared = 2',
+			}),
+			Object.freeze({
+				target: 'rollbackRestoresOnAbort',
+				from: "state.phase = 'rolledBack'\n\tstate.cleared = 0",
+				to: "state.phase = 'rolledBack'",
+			}),
+		]),
+	}),
+	Object.freeze({
+		name: 'memoryHydrationLifecycle',
+		subjects: Object.freeze(['src/core/MemoryStore.ts']),
+		deadlock: false,
+		invariants: Object.freeze([
+			'noWorkAfterDestroyDuringHydrate',
+			'noWorkAfterAbortDuringHydrate',
+			'hydrateAtMostOnce',
+		]),
+		states: 16,
+		controls: Object.freeze([
+			Object.freeze({
+				target: 'noWorkAfterDestroyDuringHydrate',
+				from: "if (state.destroyed === 'yes') return\n\t",
+				to: '',
+			}),
+			Object.freeze({
+				target: 'noWorkAfterAbortDuringHydrate',
+				from: "if (state.aborted === 'yes') return\n\t",
+				to: '',
+			}),
+			Object.freeze({
+				target: 'hydrateAtMostOnce',
+				from: "state.hydratePhase = 'done'\n\tstate.pendingSnapshot = 'no'",
+				to: "state.hydratePhase = 'done'",
+			}),
+		]),
+	}),
+	Object.freeze({
+		name: 'memoryStoreSerialization',
+		subjects: Object.freeze(['src/core/MemoryStore.ts']),
+		deadlock: false,
+		invariants: Object.freeze([
+			'singleActiveOperation',
+			'noEventAfterDestroy',
+			'closeAfterPriorOperations',
+		]),
+		states: 64,
+		controls: Object.freeze([
+			Object.freeze({
+				target: 'singleActiveOperation',
+				from: "if (state.op2 !== 'waiting') return\n\tif (state.tail !== 'free') return",
+				to: "if (state.op2 !== 'waiting') return",
+			}),
+			Object.freeze({
+				target: 'noEventAfterDestroy',
+				from: "if (state.op1 !== 'flushing') return\n\tif (state.destroyed === 'yes') return",
+				to: "if (state.op1 !== 'flushing') return",
+			}),
+			Object.freeze({
+				target: 'closeAfterPriorOperations',
+				from: "if (state.close !== 'waiting') return\n\tif (state.tail !== 'free') return",
+				to: "if (state.close !== 'waiting') return",
+			}),
+		]),
+	}),
+])
 
 /** Executes the full lifecycle parity suite against `:memory:` and file-reopened `SQLiteDriver`. */
 export async function runMemorySQLiteParity(): Promise<boolean> {

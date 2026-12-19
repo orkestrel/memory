@@ -5,14 +5,18 @@ import { describe, expect, it } from 'vitest'
 import {
 	checkMemoryBrandedErrorsAcrossCopies,
 	MEMORY_MATRICES_DIRECTORY,
+	MEMORY_TLA_CASES,
+	MEMORY_TLA_DIRECTORY,
 	MEMORY_WORKSPACE_ROOT,
 	runMemorySQLiteParity,
 } from './setupServer.js'
 
 describe('server test setup helpers', () => {
-	it('resolves the workspace root and tracked matrices directory', () => {
+	it('resolves the workspace root, tracked matrices directory, and TLA-ts catalog', () => {
 		expect(existsSync(join(MEMORY_WORKSPACE_ROOT, 'package.json'))).toBe(true)
 		expect(existsSync(MEMORY_MATRICES_DIRECTORY)).toBe(true)
+		expect(existsSync(MEMORY_TLA_DIRECTORY)).toBe(true)
+		expect(MEMORY_TLA_CASES).toHaveLength(3)
 	})
 
 	it('proves SQLite lifecycle and durable reopen parity', async () => {

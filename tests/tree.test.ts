@@ -1,3 +1,5 @@
+import type { TLACase } from '@orkestrel/test'
+import * as tla from 'tla'
 import {
 	appendMatrixConflict,
 	buildMatrixSubjects,
@@ -5,6 +7,7 @@ import {
 	executeScenarios,
 	filterMatrixDistinct,
 	filterMatrixRows,
+	renderTLAFindings,
 	replaceMatrixOutcome,
 	replaceMatrixRow,
 	replaceMatrixWhy,
@@ -16,7 +19,15 @@ import {
 	scanMatrixTransitions,
 	scanMatrixUnlisted,
 } from '@orkestrel/test'
-import { listMatrices, readMatrices, readMatrix } from '@orkestrel/test/server'
+import {
+	listMatrices,
+	listTLASpecs,
+	readMatrices,
+	readMatrix,
+	readTLASpec,
+	scanTLA,
+	scanTLACitations,
+} from '@orkestrel/test/server'
 import { describe, expect, it } from 'vitest'
 import {
 	buildMemoryArtifactsMatrixCases,
@@ -46,7 +57,12 @@ import {
 	MEMORY_SNAPSHOT_PAYLOADS,
 	MEMORY_SNAPSHOT_SIGNALS,
 } from './setup.js'
-import { MEMORY_MATRICES_DIRECTORY } from './setupServer.js'
+import {
+	MEMORY_MATRICES_DIRECTORY,
+	MEMORY_TLA_CASES,
+	MEMORY_TLA_DIRECTORY,
+	MEMORY_WORKSPACE_ROOT,
+} from './setupServer.js'
 
 describe('memory decision and transition matrices', () => {
 	const matrices = readMatrices(MEMORY_MATRICES_DIRECTORY)
@@ -246,4 +262,26 @@ describe('memory decision and transition matrices', () => {
 			0,
 		)
 	})
+})
+
+describe('TLA-ts concurrency models', () => {
+	it('lists every tracked TLA-ts specification 1:1 with MEMORY_TLA_CASES', () => {
+		const names = MEMORY_TLA_CASES.map((entry: TLACase) => entry.name)
+		expect(listTLASpecs(MEMORY_TLA_DIRECTORY)).toStrictEqual(
+			names.toSorted((left, right) => left.localeCompare(right, 'en')),
+		)
+	})
+
+	it.for(MEMORY_TLA_CASES)(
+		'verifies $name TLA-ts model and negative controls',
+		{ timeout: 60_000 },
+		async (entry) => {
+			const source = readTLASpec(MEMORY_TLA_DIRECTORY, entry.name)
+			expect(renderTLAFindings(scanTLACitations(MEMORY_WORKSPACE_ROOT, entry, source))).toBe('')
+			const result = await scanTLA(tla, entry, source)
+			expect(renderTLAFindings(result.findings)).toBe('')
+			expect(result.distinct).toBeGreaterThan(0)
+			expect(result.tier).toBe('native')
+		},
+	)
 })

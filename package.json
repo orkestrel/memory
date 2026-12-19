@@ -85,10 +85,11 @@
 		"@orkestrel/interpret": "^0.0.42",
 		"@orkestrel/probe": "^0.0.38",
 		"@orkestrel/scaffold": "^0.0.165",
-		"@orkestrel/test": "^0.0.60",
+		"@orkestrel/test": "^0.0.62",
 		"@types/node": "^24.19.5",
 		"oxfmt": "^0.82.0",
 		"oxlint": "1.96.0",
+		"tla": "0.0.22",
 		"typescript": "^7.0.2",
 		"vite": "^8.4.2",
 		"vitest": "^5.1.2"
