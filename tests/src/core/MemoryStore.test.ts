@@ -1,3 +1,4 @@
+import type { DriverInterface, StorageOperation } from '@orkestrel/database'
 import type { MemoryInterface } from '@src/core'
 import { createDatabase, createInMemoryDriver, DatabaseError } from '@orkestrel/database'
 import { createMemory, MEMORY_INDEXES, MEMORY_TABLES, MemoryStore } from '@src/core'
@@ -344,6 +345,76 @@ describe('memory store coordinator', () => {
 		expect(preserved.claims).toHaveLength(3)
 		expect(preserved.episodes).toHaveLength(1)
 		expect(preserved.watermarks).toHaveLength(1)
+		await memory.destroy()
+	})
+
+	it('commits restore, clear, and initial snapshot hydration atomically through driver.batch', async () => {
+		const inner = createInMemoryDriver()
+		const batchSizes: number[] = []
+		const batchOps: Array<readonly StorageOperation[]> = []
+		const directCalls: string[] = []
+		const state = { failBatch: false }
+		const baseBatch = inner.batch
+		if (baseBatch === undefined) throw new Error('Expected InMemoryDriver to implement batch')
+		const spyDriver: DriverInterface = new Proxy(inner, {
+			get(target, property) {
+				if (property === 'batch') {
+					return async (
+						operations: readonly StorageOperation[],
+						options?: Parameters<NonNullable<DriverInterface['batch']>>[1],
+					) => {
+						batchSizes.push(operations.length)
+						batchOps.push(operations)
+						if (state.failBatch) throw new DatabaseError('DRIVER', 'injected batch failure')
+						return baseBatch.call(target, operations, options)
+					}
+				}
+				if (property === 'clear' || property === 'insert') {
+					const value = Reflect.get(target, property, target)
+					if (typeof value === 'function') {
+						return (...args: unknown[]) => {
+							directCalls.push(String(property))
+							return Reflect.apply(value, target, args)
+						}
+					}
+				}
+				const value = Reflect.get(target, property, target)
+				return typeof value === 'function' ? value.bind(target) : value
+			},
+		})
+		const fixture = createMemoryDeepSnapshotFixture()
+		const memory = createMemory({ driver: spyDriver, snapshot: fixture })
+		// First read triggers initial snapshot hydration through one atomic batch call.
+		expect((await memory.snapshot()).claims).toHaveLength(fixture.claims.length)
+		expect(batchSizes).toHaveLength(1)
+		expect(batchOps[0]?.slice(0, 7).every((op) => op.operation === 'clear')).toBe(true)
+		expect(batchOps[0]?.slice(7).every((op) => op.operation === 'insert')).toBe(true)
+		expect(directCalls).toHaveLength(0)
+
+		// restore() uses exactly one batch call with all 7 clears + non-empty inserts.
+		await memory.restore(fixture)
+		expect(batchSizes).toHaveLength(2)
+		expect(directCalls).toHaveLength(0)
+
+		// Rejecting driver.batch leaves stored data intact and rolls back clock/sync state.
+		const futureTime = Date.now() + 5_000_000
+		const futureFixture = {
+			...fixture,
+			episodes: fixture.episodes.map((entry) => ({ ...entry, time: futureTime })),
+		}
+		state.failBatch = true
+		await expect(memory.restore(futureFixture)).rejects.toThrow('injected batch failure')
+		state.failBatch = false
+		expect((await memory.snapshot()).claims).toHaveLength(fixture.claims.length)
+
+		// clear() uses exactly one batch call containing the 7 table clears.
+		const priorCount = batchSizes.length
+		await memory.clear()
+		expect(batchSizes).toHaveLength(priorCount + 1)
+		expect(batchOps.at(-1)).toHaveLength(7)
+		expect(batchOps.at(-1)?.every((op) => op.operation === 'clear')).toBe(true)
+		expect(directCalls).toHaveLength(0)
+		expect((await memory.snapshot()).claims).toHaveLength(0)
 		await memory.destroy()
 	})
 })

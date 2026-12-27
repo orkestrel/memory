@@ -1,6 +1,7 @@
 import type { OptionFault } from '@orkestrel/contract'
 import type {
 	DatabaseInterface,
+	DatabaseOperation,
 	DatabaseStorageInterface,
 	DriverInterface,
 	OperationOptions,
@@ -81,6 +82,7 @@ import { MEMORY_INDEXES, MEMORY_TABLES } from './schemas.js'
  */
 export class MemoryStore implements MemoryStoreInterface {
 	readonly #database: DatabaseInterface<typeof MEMORY_TABLES>
+	readonly #batchable: boolean
 	readonly #limit: number
 	readonly #emitters: MemoryStoreEmitterMap
 	#pendingSnapshot: MemorySnapshot | undefined
@@ -170,8 +172,10 @@ export class MemoryStore implements MemoryStoreInterface {
 			this.#pendingSnapshot =
 				snapshots.get(resolved.snapshot) ?? captureMemorySnapshot(resolved.snapshot)
 		}
+		const driver = resolved.driver ?? createInMemoryDriver()
+		this.#batchable = isFunction(driver.batch) || isFunction(driver.transaction)
 		this.#database = createDatabase({
-			driver: resolved.driver ?? createInMemoryDriver(),
+			driver,
 			tables: MEMORY_TABLES,
 			indexes: MEMORY_INDEXES,
 		})
@@ -628,12 +632,51 @@ export class MemoryStore implements MemoryStoreInterface {
 		if (copy === undefined) {
 			throw new MemoryError('Invalid memory snapshot', { code: 'SNAPSHOT' })
 		}
+		if (this.#batchable) {
+			await this.#execute(
+				async (database) => {
+					const priorTime = this.#lastTime
+					const priorSynced = this.#clockSynced
+					try {
+						this.check(resolved?.signal)
+						await database.batch(this.#seedOperations(copy), resolved)
+						this.#advanceClock(copy)
+						this.#clockSynced = true
+					} catch (error) {
+						this.#lastTime = priorTime
+						this.#clockSynced = priorSynced
+						throw error
+					}
+				},
+				resolved,
+				true,
+			)
+			return
+		}
 		await this.#transact((storage) => this.#seed(storage, copy, resolved), resolved, true)
 	}
 
 	async empty(options?: OperationOptions): Promise<void> {
 		this.alive()
 		const resolved = this.options(options)
+		if (this.#batchable) {
+			await this.#execute(
+				async (database) => {
+					const priorSynced = this.#clockSynced
+					try {
+						this.check(resolved?.signal)
+						await database.batch(this.#clearOperations(), resolved)
+						this.#clockSynced = true
+					} catch (error) {
+						this.#clockSynced = priorSynced
+						throw error
+					}
+				},
+				resolved,
+				true,
+			)
+			return
+		}
 		await this.#transact((storage) => this.#empty(storage, resolved), resolved, true)
 	}
 
@@ -792,6 +835,124 @@ export class MemoryStore implements MemoryStoreInterface {
 				options,
 			)
 		}
+		this.#advanceClock(snapshot)
+	}
+
+	#clearOperations(): ReadonlyArray<DatabaseOperation<typeof MEMORY_TABLES>> {
+		return [
+			{ operation: 'clear', table: 'grounds' },
+			{ operation: 'clear', table: 'supports' },
+			{ operation: 'clear', table: 'episodes' },
+			{ operation: 'clear', table: 'edges' },
+			{ operation: 'clear', table: 'claims' },
+			{ operation: 'clear', table: 'artifacts' },
+			{ operation: 'clear', table: 'watermarks' },
+		]
+	}
+
+	#seedOperations(
+		snapshot: MemorySnapshot,
+	): ReadonlyArray<DatabaseOperation<typeof MEMORY_TABLES>> {
+		const operations: Array<DatabaseOperation<typeof MEMORY_TABLES>> = [...this.#clearOperations()]
+		if (snapshot.artifacts.length > 0) {
+			operations.push({
+				operation: 'add',
+				table: 'artifacts',
+				rows: snapshot.artifacts.map((entry) => ({
+					id: entry.id,
+					category: entry.category,
+					name: entry.name,
+					version: entry.version,
+					hash: entry.hash,
+					...pickDefined({ parent: entry.parent }),
+					payload: cloneJSONValue(entry.payload),
+					time: entry.time,
+				})),
+			})
+		}
+		if (snapshot.claims.length > 0) {
+			operations.push({
+				operation: 'add',
+				table: 'claims',
+				rows: snapshot.claims.map((entry) => ({
+					id: entry.id,
+					subject: entry.subject,
+					field: encodeMemoryField(entry.field),
+					value: cloneJSONValue(entry.value),
+					confidence: entry.confidence,
+					status: entry.status,
+					...pickDefined({ predecessor: entry.predecessor, retired: entry.retired }),
+					time: entry.time,
+				})),
+			})
+		}
+		if (snapshot.edges.length > 0) {
+			operations.push({
+				operation: 'add',
+				table: 'edges',
+				rows: snapshot.edges.map((entry) => ({
+					id: entry.id,
+					source: entry.source,
+					label: entry.label,
+					target: entry.target,
+					confidence: entry.confidence,
+					status: entry.status,
+					...pickDefined({ retired: entry.retired }),
+					time: entry.time,
+				})),
+			})
+		}
+		if (snapshot.episodes.length > 0) {
+			operations.push({
+				operation: 'add',
+				table: 'episodes',
+				rows: snapshot.episodes.map((entry) => ({
+					id: entry.id,
+					session: entry.session,
+					category: entry.category,
+					payload: cloneJSONValue(entry.payload),
+					time: entry.time,
+				})),
+			})
+		}
+		if (snapshot.supports.length > 0) {
+			operations.push({
+				operation: 'add',
+				table: 'supports',
+				rows: snapshot.supports.map((entry) => ({
+					id: computeLinkKey(entry.claim, entry.episode),
+					claim: entry.claim,
+					episode: entry.episode,
+				})),
+			})
+		}
+		if (snapshot.grounds.length > 0) {
+			operations.push({
+				operation: 'add',
+				table: 'grounds',
+				rows: snapshot.grounds.map((entry) => ({
+					id: computeLinkKey(entry.edge, entry.episode),
+					edge: entry.edge,
+					episode: entry.episode,
+				})),
+			})
+		}
+		if (snapshot.watermarks.length > 0) {
+			operations.push({
+				operation: 'add',
+				table: 'watermarks',
+				rows: snapshot.watermarks.map((entry) => ({
+					id: JSON.stringify([entry.category, entry.name]),
+					category: entry.category,
+					name: entry.name,
+					version: entry.version,
+				})),
+			})
+		}
+		return operations
+	}
+
+	#advanceClock(snapshot: MemorySnapshot): void {
 		const maxSeeded = computeMemoryMaximumTimestamp([
 			...snapshot.artifacts.map((entry) => entry.time),
 			...snapshot.claims.flatMap((entry) => [entry.time, entry.retired]),
@@ -891,18 +1052,18 @@ export class MemoryStore implements MemoryStoreInterface {
 		const priorTime = this.#lastTime
 		const priorSynced = this.#clockSynced
 		try {
-			await this.#database.transaction(async (storage) => {
-				const tables: ReadonlyArray<keyof typeof MEMORY_TABLES> = [
-					'artifacts',
-					'claims',
-					'edges',
-					'episodes',
-					'supports',
-					'grounds',
-					'watermarks',
-				]
+			const tables: ReadonlyArray<keyof typeof MEMORY_TABLES> = [
+				'artifacts',
+				'claims',
+				'edges',
+				'episodes',
+				'supports',
+				'grounds',
+				'watermarks',
+			]
+			if (this.#batchable) {
 				for (const name of tables) {
-					const existing = await storage.table(name).records({ limit: 1 }, options)
+					const existing = await this.#database.table(name).records({ limit: 1 }, options)
 					if (existing.length > 0) {
 						throw new MemoryError(`Cannot seed non-empty table '${name}' from initial snapshot`, {
 							code: 'SNAPSHOT',
@@ -910,8 +1071,23 @@ export class MemoryStore implements MemoryStoreInterface {
 						})
 					}
 				}
-				await this.#seed(storage, snapshot, options)
-			}, options)
+				this.check(options?.signal)
+				await this.#database.batch(this.#seedOperations(snapshot), options)
+				this.#advanceClock(snapshot)
+			} else {
+				await this.#database.transaction(async (storage) => {
+					for (const name of tables) {
+						const existing = await storage.table(name).records({ limit: 1 }, options)
+						if (existing.length > 0) {
+							throw new MemoryError(`Cannot seed non-empty table '${name}' from initial snapshot`, {
+								code: 'SNAPSHOT',
+								context: { table: name },
+							})
+						}
+					}
+					await this.#seed(storage, snapshot, options)
+				}, options)
+			}
 			this.#pendingSnapshot = undefined
 			this.#clockSynced = true
 		} catch (error) {
