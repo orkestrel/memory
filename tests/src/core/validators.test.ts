@@ -1,3 +1,4 @@
+import { createHostileValues } from '@orkestrel/test'
 import {
 	isMemoryArtifact,
 	isMemoryArtifactInput,
@@ -17,9 +18,13 @@ import {
 	isMemoryGround,
 	isMemoryRecall,
 	isMemoryRevisionInput,
+	isMemorySearchQuery,
+	isMemorySearchTarget,
+	isMemorySearchZone,
 	isMemorySnapshot,
 	isMemorySupport,
 	isMemoryWatermark,
+	isTextVectorizer,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { createMemoryDeepSnapshotFixture, createMemoryThrowingProxy } from '../../setup.js'
@@ -453,5 +458,49 @@ describe('memory validators', () => {
 		).toBe(true)
 		expect(isMemorySnapshot({ ...base, artifacts: [], watermarks: [auto] })).toBe(true)
 		expect(isMemorySnapshot({ ...base, artifacts: [], watermarks: [] })).toBe(true)
+	})
+
+	it('validates search targets, zones, vectorizers, and queries with hostile totality', () => {
+		expect(isMemorySearchTarget('claim')).toBe(true)
+		expect(isMemorySearchTarget('other')).toBe(false)
+		expect(isMemorySearchZone('subject')).toBe(true)
+		expect(isMemorySearchZone('body')).toBe(false)
+		expect(isTextVectorizer({ dimension: 64, encode: () => new Int8Array(64) })).toBe(true)
+		expect(
+			isTextVectorizer({
+				dimension: 64,
+				encode: () => new Int8Array(64),
+				coverage: () => 0.75,
+			}),
+		).toBe(true)
+		expect(
+			isTextVectorizer({
+				dimension: 64,
+				encode: () => new Int8Array(64),
+				coverage: 'bad',
+			}),
+		).toBe(false)
+		expect(isTextVectorizer({ dimension: 0, encode: () => new Int8Array(0) })).toBe(false)
+		expect(isTextVectorizer({ dimension: -0, encode: () => new Int8Array(0) })).toBe(false)
+		expect(isMemorySearchQuery({ text: 'valve pressure', limit: 10, floor: 0.2 })).toBe(true)
+		expect(isMemorySearchQuery({ text: 'valve', zones: ['subject', 'field'] })).toBe(true)
+		expect(isMemorySearchQuery({ text: '' })).toBe(false)
+		expect(isMemorySearchQuery({ text: 'valve', floor: -0 })).toBe(false)
+		expect(isMemorySearchQuery({ text: 'valve', floor: 1.5 })).toBe(false)
+		expect(isMemorySearchQuery({ text: 'valve', limit: 0 })).toBe(false)
+		for (const [index, value] of createHostileValues().entries()) {
+			const outcome = { accepted: true }
+			expect(
+				() => {
+					outcome.accepted =
+						isMemorySearchTarget(value) ||
+						isMemorySearchZone(value) ||
+						isTextVectorizer(value) ||
+						isMemorySearchQuery(value)
+				},
+				`hostile[${String(index)}]`,
+			).not.toThrow()
+			expect(outcome.accepted, `hostile[${String(index)}]`).toBe(false)
+		}
 	})
 })

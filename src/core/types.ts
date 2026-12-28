@@ -7,6 +7,7 @@ import type {
 	OrderDirection,
 } from '@orkestrel/database'
 import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
+import type { TextVectorizerInterface } from '@orkestrel/intake'
 import type {
 	MEMORY_CLAIM_STATUSES,
 	MEMORY_EDGE_STATUSES,
@@ -33,6 +34,37 @@ export type MemoryClaimStatus = (typeof MEMORY_CLAIM_STATUSES)[number]
 
 /** Names the closed lifecycle status of a stored {@link MemoryEdge}. */
 export type MemoryEdgeStatus = (typeof MEMORY_EDGE_STATUSES)[number]
+
+/** Names the closed record target classified in a hybrid memory search hit. */
+export type MemorySearchTarget = 'claim' | 'episode' | 'edge' | 'artifact'
+
+/** Names the closed fielded BM25F zone scored by hybrid memory search. */
+export type MemorySearchZone = 'subject' | 'field' | 'value'
+
+/** Configures a bounded hybrid BM25F + signed character-hash search over stored memory records. */
+export interface MemorySearchQuery extends OperationOptions {
+	readonly text: string
+	readonly limit?: number
+	readonly floor?: number
+	readonly zones?: readonly MemorySearchZone[]
+}
+
+/** Describes one ranked hit returned by {@link MemoryInterface.search}. */
+export interface MemorySearchMatch {
+	readonly id: string
+	readonly target: MemorySearchTarget
+	readonly subject: string
+	readonly score: number
+	readonly margin: number
+	readonly coverage: number
+}
+
+/** Holds ranked matches and query lexical coverage returned by {@link MemoryInterface.search}. */
+export interface MemorySearchResult {
+	readonly query: string
+	readonly matches: readonly MemorySearchMatch[]
+	readonly coverage: number
+}
 
 /** Identifies a versioned artifact by category, name, and optional exact version. */
 export interface MemoryArtifactKey {
@@ -563,6 +595,7 @@ export interface MemoryOptions {
 	readonly driver?: DriverInterface
 	readonly snapshot?: MemorySnapshot
 	readonly limit?: number
+	readonly vectorizer?: TextVectorizerInterface
 	readonly artifacts?: MemoryArtifactManagerOptions
 	readonly claims?: MemoryClaimManagerOptions
 	readonly edges?: MemoryEdgeManagerOptions
@@ -589,6 +622,14 @@ export interface MemoryInterface {
 	 * @returns Deeply frozen claims, contested claims, incident held edges, partial subjects, and truncation flag
 	 */
 	recall(query: MemoryRecallQuery): Promise<MemoryRecall>
+	/**
+	 * Searches active claims, episodes, held edges, and artifacts using fielded BM25F fused with
+	 * lexical-hit-gated signed character-hash vectors and a SimHash prefilter.
+	 *
+	 * @param query - Search text, optional result limit, score floor, zone filter, and abort signal
+	 * @returns Deeply frozen ranked matches with margin and lexical coverage
+	 */
+	search(query: MemorySearchQuery): Promise<MemorySearchResult>
 	/**
 	 * Retracts active claims on `subject` (and incident held edges when `options.fields` is omitted).
 	 *

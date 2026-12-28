@@ -1,10 +1,14 @@
 import { createInMemoryDriver } from '@orkestrel/database'
-import { createMemory, isMemorySnapshot, recallToSubject } from '@src/core'
+import { computeSearchCoverage, createStaticVectorizer } from '@orkestrel/intake'
+import { createSignal } from '@orkestrel/test'
+import { createMemory, isMemorySnapshot, MEMORY_SEARCH_ALPHA, recallToSubject } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	assertMemoryDeeplyFrozen,
+	buildStaticVectorizerBytes,
 	createMemoryDeepSnapshotFixture,
 	expectMemoryErrorCode,
+	runMemorySearchBenchmark,
 } from '../../setup.js'
 
 describe('memory facade', () => {
@@ -600,5 +604,219 @@ describe('memory facade', () => {
 		})
 		expect(reissued.version).toBe(2)
 		await memory.destroy()
+	})
+
+	it('searches claims, edges, episodes, and artifacts with BM25F, lexical gate, vectorizer, abort hygiene, and sketch persistence', async () => {
+		const sharedDriver = createInMemoryDriver()
+		const memory = createMemory({ driver: sharedDriver })
+		try {
+			await memory.episodes.add({
+				session: 'ops-1',
+				category: 'telemetry',
+				payload: { note: 'coolant pump inspected' },
+			})
+			await memory.claims.add({
+				subject: 'valve-17',
+				field: 'pressure',
+				value: '84 kPa nominal',
+			})
+			await memory.claims.add({
+				subject: 'valve-17',
+				field: 'temperature',
+				value: '31 C nominal',
+			})
+			await memory.edges.add({
+				source: 'valve-17',
+				label: 'feeds',
+				target: 'manifold-2',
+			})
+			await memory.artifacts.add({
+				category: 'manual',
+				name: 'valve-guide',
+				hash: 'h-vg',
+				payload: { text: 'calibrate relief spring' },
+			})
+
+			const exact = await memory.search({ text: 'valve-17 pressure', limit: 5 })
+			expect(exact.matches[0]?.target).toBe('claim')
+			expect(exact.matches[0]?.subject).toBe('valve-17')
+			expect(exact.matches[0]?.coverage).toBeGreaterThan(0)
+			assertMemoryDeeplyFrozen(exact)
+
+			const typo = await memory.search({ text: 'valve-17 pressre', limit: 5 })
+			expect(typo.matches[0]?.target).toBe('claim')
+			expect(typo.matches[0]?.subject).toBe('valve-17')
+
+			const fielded = await memory.search({ text: 'pressure', zones: ['field'] })
+			expect(fielded.matches.length).toBeGreaterThan(0)
+			expect(fielded.matches.every((hit) => hit.target === 'claim')).toBe(true)
+
+			const miss = await memory.search({ text: 'xyzzyunmatchedtoken' })
+			expect(miss.matches).toEqual([])
+			expect(miss.coverage).toBe(0)
+
+			const stopwordOnly = await memory.search({ text: 'the and of' })
+			expect(stopwordOnly.matches).toEqual([])
+
+			const sig = createSignal()
+			const withSignal = await memory.search({ text: 'manifold-2', signal: sig.signal })
+			expect(withSignal.matches[0]?.target).toBe('edge')
+			expect(sig.count).toBe(0)
+
+			const aborted = createSignal()
+			aborted.controller.abort('stop')
+			await expectMemoryErrorCode(
+				() => memory.search({ text: 'valve-17', signal: aborted.signal }),
+				'ABORT',
+			)
+			expect(aborted.count).toBe(0)
+
+			const persistedRows: unknown[] = []
+			for await (const row of sharedDriver.scan('sketches')) {
+				persistedRows.push(row)
+			}
+			expect(persistedRows.length).toBe(5)
+
+			await memory.forget('valve-17')
+			const afterForget = await memory.search({ text: 'valve-17 pressure' })
+			expect(afterForget.matches.every((hit) => hit.subject !== 'valve-17')).toBe(true)
+
+			const snap = await memory.snapshot()
+			await memory.restore(snap)
+			const afterRestore = await memory.search({ text: 'relief spring' })
+			expect(afterRestore.matches[0]?.target).toBe('artifact')
+		} finally {
+			await memory.destroy()
+		}
+
+		const customMem = createMemory({
+			vectorizer: {
+				dimension: 8,
+				encode: (text) => {
+					const out = new Int8Array(8)
+					out[0] = text.includes('pressure') ? 120 : 10
+					return out
+				},
+			},
+		})
+		try {
+			await customMem.claims.add({ subject: 'bay-a', field: 'pressure', value: 42 })
+			const hit = await customMem.search({ text: 'bay-a pressure' })
+			expect(hit.matches[0]?.subject).toBe('bay-a')
+		} finally {
+			await customMem.destroy()
+		}
+
+		const badVecMem = createMemory({
+			vectorizer: {
+				dimension: 8,
+				encode: () => new Int8Array(4),
+			},
+		})
+		try {
+			await badVecMem.claims.add({ subject: 'bay-b', field: 'flow', value: 7 })
+			await expectMemoryErrorCode(() => badVecMem.search({ text: 'bay-b' }), 'VALUE')
+		} finally {
+			await badVecMem.destroy()
+		}
+	})
+
+	it(
+		'clears the A1 500-query / 10,000-claim Tier-0 hybrid search kill gate with paired bootstrap CI',
+		{ timeout: 30_000 },
+		async () => {
+			const report = await runMemorySearchBenchmark()
+			console.log('[A1-BENCH]', JSON.stringify(report))
+			expect(report.exactPct).toBeGreaterThanOrEqual(98)
+			expect(report.typoPct).toBeGreaterThanOrEqual(90)
+			expect(report.numericPct).toBeGreaterThanOrEqual(98)
+			expect(report.distractorFP).toBe(0)
+			expect(report.p99Ms).toBeLessThanOrEqual(5)
+			expect(report.bytesPerClaim).toBeLessThanOrEqual(350)
+			expect(report.bootstrapCI95[0]).toBeGreaterThan(0)
+			expect(computeSearchCoverage(['alpha', 'beta'], new Set(['alpha']))).toBe(0.5)
+		},
+	)
+
+	it('retrieves pure synonym hits via coverage-gated StaticVectorizer and blocks distractors', async () => {
+		const bytes = buildStaticVectorizerBytes(
+			[
+				{ word: 'velocity', weight: 1, vector: [127, 0, 0, 0, 0, 0, 0, 0] },
+				{ word: 'speed', weight: 1, vector: [127, 0, 0, 0, 0, 0, 0, 0] },
+				{ word: 'orchard', weight: 1, vector: [0, 127, 0, 0, 0, 0, 0, 0] },
+			],
+			8,
+		)
+		const vectorizer = createStaticVectorizer(bytes)
+		const memory = createMemory({ vectorizer })
+		try {
+			await memory.claims.add({ subject: 'bay-1', field: 'velocity', value: 'fast flow' })
+			await memory.claims.add({ subject: 'bay-2', field: 'apple', value: 'fresh crop' })
+			const synonymHit = await memory.search({ text: 'speed' })
+			expect(synonymHit.matches[0]?.subject).toBe('bay-1')
+			expect(synonymHit.matches[0]?.score).toBeCloseTo(0.5, 5)
+			expect(synonymHit.coverage).toBe(0)
+
+			const oovTypo = await memory.search({ text: 'velocty' })
+			expect(oovTypo.matches).toEqual([])
+			const distractor = await memory.search({ text: 'orchard' })
+			expect(distractor.matches).toEqual([])
+			const unknown = await memory.search({ text: 'quasartoken' })
+			expect(unknown.matches).toEqual([])
+		} finally {
+			await memory.destroy()
+		}
+	})
+
+	it('gates low-coverage typo queries to pure BM25F and clamps non-finite coverage()', async () => {
+		const lowCovMem = createMemory({
+			vectorizer: {
+				dimension: 4,
+				encode: (text) => new Int8Array(text.includes('high') ? [127, 0, 0, 0] : [0, 127, 0, 0]),
+				coverage: () => 0.4,
+			},
+		})
+		try {
+			await lowCovMem.claims.add({ subject: 'bay-1', field: 'pressure', value: 'high' })
+			await lowCovMem.claims.add({ subject: 'bay-2', field: 'pressure', value: 'low' })
+			const hit = await lowCovMem.search({ text: 'bay-1 pressure' })
+			expect(hit.matches[0]?.subject).toBe('bay-1')
+			expect(hit.matches[0]?.score).toBeCloseTo(1, 5)
+			const zeroLex = await lowCovMem.search({ text: 'unrelated' })
+			expect(zeroLex.matches).toEqual([])
+		} finally {
+			await lowCovMem.destroy()
+		}
+
+		const nanCovMem = createMemory({
+			vectorizer: {
+				dimension: 4,
+				encode: (text) => new Int8Array(text.includes('ok') ? [127, 0, 0, 0] : [0, 127, 0, 0]),
+				coverage: () => Number.NaN,
+			},
+		})
+		try {
+			await nanCovMem.claims.add({ subject: 'bay-3', field: 'flow', value: 'ok' })
+			expect((await nanCovMem.search({ text: 'nomatch' })).matches).toEqual([])
+			const lex = await nanCovMem.search({ text: 'bay-3 flow' })
+			expect(lex.matches[0]?.score).toBeCloseTo(1, 5)
+		} finally {
+			await nanCovMem.destroy()
+		}
+
+		const plainMem = createMemory({
+			vectorizer: {
+				dimension: 4,
+				encode: (text) => new Int8Array(text.includes('temp') ? [127, 0, 0, 0] : [0, 127, 0, 0]),
+			},
+		})
+		try {
+			await plainMem.claims.add({ subject: 'bay-4', field: 'temp', value: 'warm' })
+			const plainHit = await plainMem.search({ text: 'bay-4' })
+			expect(plainHit.matches[0]?.score).toBeCloseTo(1 - MEMORY_SEARCH_ALPHA, 5)
+			expect((await plainMem.search({ text: 'absentword' })).matches).toEqual([])
+		} finally {
+			await plainMem.destroy()
+		}
 	})
 })

@@ -4,6 +4,8 @@ import {
 	computeMemoryDigest,
 	computeMemoryMaximumTimestamp,
 	encodeMemoryField,
+	extractRecordZones,
+	flattenSearchValue,
 	hasStrictMemoryFieldPrefix,
 	matchesForgottenMemoryField,
 	normalizeMemoryField,
@@ -450,5 +452,19 @@ describe('memory helpers', () => {
 		).toBe('alice.age = 31 (confidence: 0.5) [contested]')
 		expect(renderMemoryClaim(retractedClaim)).toBe('alice.address.city = "Boston" [retracted]')
 		expect(renderMemoryEdge(heldEdge)).toBe('alice -[knows]-> bob (confidence: 0.9)')
+	})
+
+	it('extracts normalized record zones and flattens nested JSON values iteratively', () => {
+		expect(
+			extractRecordZones('claim', {
+				subject: 'bay-1',
+				field: 'pressure',
+				value: { reading: 42, unit: 'kPa' },
+			}),
+		).toEqual({
+			subject: 'bay-1',
+			field: 'pressure',
+			value: flattenSearchValue({ reading: 42, unit: 'kPa' }),
+		})
 	})
 })

@@ -387,8 +387,8 @@ describe('memory store coordinator', () => {
 		// First read triggers initial snapshot hydration through one atomic batch call.
 		expect((await memory.snapshot()).claims).toHaveLength(fixture.claims.length)
 		expect(batchSizes).toHaveLength(1)
-		expect(batchOps[0]?.slice(0, 7).every((op) => op.operation === 'clear')).toBe(true)
-		expect(batchOps[0]?.slice(7).every((op) => op.operation === 'insert')).toBe(true)
+		expect(batchOps[0]?.slice(0, 8).every((op) => op.operation === 'clear')).toBe(true)
+		expect(batchOps[0]?.slice(8).every((op) => op.operation === 'insert')).toBe(true)
 		expect(directCalls).toHaveLength(0)
 
 		// restore() uses exactly one batch call with all 7 clears + non-empty inserts.
@@ -407,11 +407,11 @@ describe('memory store coordinator', () => {
 		state.failBatch = false
 		expect((await memory.snapshot()).claims).toHaveLength(fixture.claims.length)
 
-		// clear() uses exactly one batch call containing the 7 table clears.
+		// clear() uses exactly one batch call containing the 7 relational tables plus derived sketches.
 		const priorCount = batchSizes.length
 		await memory.clear()
 		expect(batchSizes).toHaveLength(priorCount + 1)
-		expect(batchOps.at(-1)).toHaveLength(7)
+		expect(batchOps.at(-1)).toHaveLength(8)
 		expect(batchOps.at(-1)?.every((op) => op.operation === 'clear')).toBe(true)
 		expect(directCalls).toHaveLength(0)
 		expect((await memory.snapshot()).claims).toHaveLength(0)

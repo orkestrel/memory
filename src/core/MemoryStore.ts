@@ -65,7 +65,8 @@ import {
 	refuseMemoryClaimOverlap,
 } from './helpers.js'
 import { MEMORY_RELATIONS } from './relations.js'
-import { MEMORY_INDEXES, MEMORY_TABLES } from './schemas.js'
+import { MEMORY_INDEXES, MEMORY_SKETCH_TABLE, MEMORY_TABLES } from './schemas.js'
+import { isTextVectorizer } from './validators.js'
 
 /**
  * Coordinates the internal database, FIFO transaction serialization, post-commit
@@ -81,7 +82,9 @@ import { MEMORY_INDEXES, MEMORY_TABLES } from './schemas.js'
  * ```
  */
 export class MemoryStore implements MemoryStoreInterface {
-	readonly #database: DatabaseInterface<typeof MEMORY_TABLES>
+	readonly #database: DatabaseInterface<
+		typeof MEMORY_TABLES & { readonly sketches: typeof MEMORY_SKETCH_TABLE }
+	>
 	readonly #batchable: boolean
 	readonly #limit: number
 	readonly #emitters: MemoryStoreEmitterMap
@@ -117,6 +120,7 @@ export class MemoryStore implements MemoryStoreInterface {
 						isNonNegativeInteger(value) && value >= 1 && value <= MAXIMUM_MEMORY_LIMIT,
 					DEFAULT_MEMORY_LIMIT,
 				),
+				vectorizer: optionalOption(isTextVectorizer),
 				artifacts: optionalGroupOption({
 					on: optionalOption((value): value is EmitterHooks<MemoryArtifactManagerEventMap> =>
 						recordOf({ add: isFunction, remove: isFunction }, ['add', 'remove'])(value),
@@ -176,7 +180,7 @@ export class MemoryStore implements MemoryStoreInterface {
 		this.#batchable = isFunction(driver.batch) || isFunction(driver.transaction)
 		this.#database = createDatabase({
 			driver,
-			tables: MEMORY_TABLES,
+			tables: { ...MEMORY_TABLES, sketches: MEMORY_SKETCH_TABLE },
 			indexes: MEMORY_INDEXES,
 		})
 	}
@@ -634,12 +638,12 @@ export class MemoryStore implements MemoryStoreInterface {
 		}
 		if (this.#batchable) {
 			await this.#execute(
-				async (database) => {
+				async () => {
 					const priorTime = this.#lastTime
 					const priorSynced = this.#clockSynced
 					try {
 						this.check(resolved?.signal)
-						await database.batch(this.#seedOperations(copy), resolved)
+						await this.#database.batch(this.#seedOperations(copy), resolved)
 						this.#advanceClock(copy)
 						this.#clockSynced = true
 					} catch (error) {
@@ -661,11 +665,11 @@ export class MemoryStore implements MemoryStoreInterface {
 		const resolved = this.options(options)
 		if (this.#batchable) {
 			await this.#execute(
-				async (database) => {
+				async () => {
 					const priorSynced = this.#clockSynced
 					try {
 						this.check(resolved?.signal)
-						await database.batch(this.#clearOperations(), resolved)
+						await this.#database.batch(this.#clearOperations(), resolved)
 						this.#clockSynced = true
 					} catch (error) {
 						this.#clockSynced = priorSynced
@@ -838,7 +842,9 @@ export class MemoryStore implements MemoryStoreInterface {
 		this.#advanceClock(snapshot)
 	}
 
-	#clearOperations(): ReadonlyArray<DatabaseOperation<typeof MEMORY_TABLES>> {
+	#clearOperations(): ReadonlyArray<
+		DatabaseOperation<typeof MEMORY_TABLES & { readonly sketches: typeof MEMORY_SKETCH_TABLE }>
+	> {
 		return [
 			{ operation: 'clear', table: 'grounds' },
 			{ operation: 'clear', table: 'supports' },
@@ -847,13 +853,18 @@ export class MemoryStore implements MemoryStoreInterface {
 			{ operation: 'clear', table: 'claims' },
 			{ operation: 'clear', table: 'artifacts' },
 			{ operation: 'clear', table: 'watermarks' },
+			{ operation: 'clear', table: 'sketches' },
 		]
 	}
 
 	#seedOperations(
 		snapshot: MemorySnapshot,
-	): ReadonlyArray<DatabaseOperation<typeof MEMORY_TABLES>> {
-		const operations: Array<DatabaseOperation<typeof MEMORY_TABLES>> = [...this.#clearOperations()]
+	): ReadonlyArray<
+		DatabaseOperation<typeof MEMORY_TABLES & { readonly sketches: typeof MEMORY_SKETCH_TABLE }>
+	> {
+		const operations: Array<
+			DatabaseOperation<typeof MEMORY_TABLES & { readonly sketches: typeof MEMORY_SKETCH_TABLE }>
+		> = [...this.#clearOperations()]
 		if (snapshot.artifacts.length > 0) {
 			operations.push({
 				operation: 'add',
@@ -963,10 +974,14 @@ export class MemoryStore implements MemoryStoreInterface {
 	}
 
 	async #empty(
-		storage: DatabaseStorageInterface<typeof MEMORY_TABLES>,
+		storage: DatabaseStorageInterface<
+			typeof MEMORY_TABLES & { readonly sketches: typeof MEMORY_SKETCH_TABLE }
+		>,
 		options?: OperationOptions,
 	): Promise<void> {
-		const tables: ReadonlyArray<keyof typeof MEMORY_TABLES> = [
+		const tables: ReadonlyArray<
+			keyof (typeof MEMORY_TABLES & { readonly sketches: typeof MEMORY_SKETCH_TABLE })
+		> = [
 			'grounds',
 			'supports',
 			'episodes',
@@ -974,6 +989,7 @@ export class MemoryStore implements MemoryStoreInterface {
 			'claims',
 			'artifacts',
 			'watermarks',
+			'sketches',
 		]
 		for (const name of tables) {
 			this.check(options?.signal)

@@ -17,6 +17,7 @@ import {
 	runMemoryJSONRoundTripCheck,
 	runMemorySQLiteParity,
 	runMemorySQLiteRecorderCheck,
+	runMemorySQLiteSketchPersistenceCheck,
 	runMemorySQLiteUpgradeCheck,
 } from '../../setupServer.js'
 
@@ -153,6 +154,16 @@ describe('memory cross-driver integration', () => {
 		} finally {
 			await memory.destroy()
 		}
+	})
+
+	it('persists derived search sketches across SQLiteDriver reopen without re-encoding records', async () => {
+		expect(await runMemorySQLiteSketchPersistenceCheck()).toEqual({
+			persistedRows: 4,
+			initialEncodes: 5,
+			reopenedEncodes: 1,
+			hitTarget: 'valve-17',
+			defaultHitTarget: 'pump-9',
+		})
 	})
 
 	it('guarantees rollback atomicity and re-entrant listener isolation', async () => {

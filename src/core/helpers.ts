@@ -1,7 +1,13 @@
 import type { FieldPath } from '@orkestrel/contract'
 import type { RowOf } from '@orkestrel/database'
 import type { MEMORY_TABLES } from './schemas.js'
-import type { MemoryClaim, MemoryEdge, MemoryRecall } from './types.js'
+import type {
+	MemoryClaim,
+	MemoryEdge,
+	MemoryRecall,
+	MemorySearchTarget,
+	MemorySearchZone,
+} from './types.js'
 import {
 	attempt,
 	canonicalStringify,
@@ -455,4 +461,51 @@ export function compareMemoryClaimRow(
 		comparePrimitives(left.field, right.field) ||
 		comparePrimitives(left.id, right.id)
 	)
+}
+
+/** Flattens a JSON value iteratively into space-delimited searchable text. */
+export function flattenSearchValue(value: unknown): string {
+	const parts: string[] = []
+	const stack: unknown[] = [value]
+	while (stack.length > 0) {
+		const item = stack.pop()
+		if (item === null || item === undefined) continue
+		if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+			parts.push(String(item))
+			continue
+		}
+		if (isArray(item)) {
+			for (let index = item.length - 1; index >= 0; index -= 1) {
+				stack.push(item[index])
+			}
+			continue
+		}
+		if (isRecord(item)) {
+			const entries = Object.entries(item)
+			for (let index = entries.length - 1; index >= 0; index -= 1) {
+				const entry = entries[index]
+				if (entry !== undefined) {
+					stack.push(entry[1])
+					stack.push(entry[0])
+				}
+			}
+		}
+	}
+	return parts.join(' ')
+}
+
+/** Extracts normalized `subject`, `field`, and `value` zone text for one searchable memory record. */
+export function extractRecordZones(
+	_target: MemorySearchTarget,
+	record: {
+		readonly subject: string
+		readonly field: string
+		readonly value: unknown
+	},
+): Readonly<Record<MemorySearchZone, string>> {
+	return {
+		subject: record.subject,
+		field: record.field,
+		value: flattenSearchValue(record.value),
+	}
 }

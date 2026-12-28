@@ -9,7 +9,13 @@ import { createDatabase, isDatabaseError, StorageRecorder } from '@orkestrel/dat
 import { createJSONDriver, createSQLiteDriver } from '@orkestrel/database/server'
 import { resolveRoot } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
-import { createMemory, isMemorySnapshot, MEMORY_INDEXES, MEMORY_TABLES } from '@src/core'
+import {
+	createMemory,
+	isMemorySnapshot,
+	MEMORY_INDEXES,
+	MEMORY_SKETCH_TABLE,
+	MEMORY_TABLES,
+} from '@src/core'
 import { cpSync, existsSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
@@ -131,6 +137,94 @@ export async function runMemorySQLiteParity(): Promise<boolean> {
 			() => createSQLiteDriver({ path }),
 			() => createSQLiteDriver({ path }),
 		)
+	} finally {
+		scratch.destroy()
+	}
+}
+
+/** Verifies derived `sketches` rows persist across `SQLiteDriver` reopen without re-encoding stored records. */
+export async function runMemorySQLiteSketchPersistenceCheck(): Promise<{
+	readonly persistedRows: number
+	readonly initialEncodes: number
+	readonly reopenedEncodes: number
+	readonly hitTarget: string | undefined
+	readonly defaultHitTarget: string | undefined
+}> {
+	const scratch = createScratch({ prefix: 'memory-sqlite-sketches-' })
+	try {
+		const path = join(scratch.path, 'sketches.sqlite')
+		const firstCalls = { count: 0 }
+		const writer = createMemory({
+			driver: createSQLiteDriver({ path }),
+			vectorizer: {
+				dimension: 8,
+				encode: (text) => {
+					firstCalls.count += 1
+					const out = new Int8Array(8)
+					out[0] = text.includes('valve') ? 120 : 10
+					return out
+				},
+			},
+		})
+		await writer.claims.add({ subject: 'valve-17', field: 'pressure', value: '420 kPa' })
+		await writer.edges.add({ source: 'valve-17', label: 'feeds', target: 'manifold-2' })
+		await writer.episodes.add({
+			session: 'sess-1',
+			category: 'note',
+			payload: { text: 'routine check' },
+		})
+		await writer.artifacts.add({
+			category: 'doc',
+			name: 'manual',
+			hash: 'h1',
+			payload: { note: 'relief spring' },
+		})
+		await writer.search({ text: 'valve-17 pressure' })
+		const initialEncodes = firstCalls.count
+		await writer.destroy()
+
+		const inspector = createDatabase({
+			driver: createSQLiteDriver({ path }),
+			tables: { ...MEMORY_TABLES, sketches: MEMORY_SKETCH_TABLE },
+			indexes: MEMORY_INDEXES,
+		})
+		const persistedKeys = await inspector.table('sketches').keys()
+		await inspector.close()
+
+		const secondCalls = { count: 0 }
+		const reopened = createMemory({
+			driver: createSQLiteDriver({ path }),
+			vectorizer: {
+				dimension: 8,
+				encode: (text) => {
+					secondCalls.count += 1
+					const out = new Int8Array(8)
+					out[0] = text.includes('valve') ? 120 : 10
+					return out
+				},
+			},
+		})
+		const reopenedHit = await reopened.search({ text: 'valve-17 pressure' })
+		const reopenedEncodes = secondCalls.count
+		await reopened.destroy()
+
+		const defaultPath = join(scratch.path, 'sketches-default.sqlite')
+		const defaultWriter = createMemory({ driver: createSQLiteDriver({ path: defaultPath }) })
+		await defaultWriter.claims.add({ subject: 'pump-9', field: 'pressure', value: '88 kPa' })
+		await defaultWriter.search({ text: 'pump-9 pressre' })
+		await defaultWriter.destroy()
+
+		const defaultReopened = createMemory({ driver: createSQLiteDriver({ path: defaultPath }) })
+		const defaultHit = await defaultReopened.search({ text: 'pump-9 pressre' })
+		await defaultReopened.destroy()
+
+		return {
+			persistedRows: persistedKeys.length,
+			initialEncodes,
+			reopenedEncodes,
+			hitTarget: reopenedHit.matches[0]?.subject,
+			defaultHitTarget: defaultHit.matches[0]?.subject,
+		}
 	} finally {
 		scratch.destroy()
 	}
@@ -398,7 +492,8 @@ export async function runMemoryIndexedDBProof(): Promise<{
 	const rootPosix = MEMORY_WORKSPACE_ROOT.replaceAll('\\', '/')
 	scratch.write(
 		'proof-entry.ts',
-		`import { createMemory, isMemorySnapshot, parseMemorySnapshot } from '${rootPosix}/src/core/index.js'
+		`import { createMemory, isMemorySnapshot, MEMORY_INDEXES, MEMORY_SKETCH_TABLE, MEMORY_TABLES, parseMemorySnapshot } from '${rootPosix}/src/core/index.js'
+import { createDatabase } from '${rootPosix}/node_modules/@orkestrel/database/dist/src/core/index.js'
 import { createIndexedDBDriver } from '${rootPosix}/node_modules/@orkestrel/database/dist/src/browser/index.js'
 
 async function runProof() {
@@ -441,10 +536,26 @@ async function runProof() {
 			throw new Error('Unexpected recall result in IDB')
 		}
 
+		const firstSearch = await memory.search({ text: 'alice age' })
+		if (firstSearch.matches[0]?.target !== 'claim' || firstSearch.matches[0]?.subject !== 'alice') {
+			throw new Error('Unexpected initial search result in IDB')
+		}
+
 		const snap = await memory.snapshot()
 		const reparsed = parseMemorySnapshot(JSON.stringify(snap))
 		if (!isMemorySnapshot(snap) || !reparsed) throw new Error('Snapshot validation failed in IDB')
 		await memory.destroy()
+
+		const sketchDb = createDatabase({
+			driver: createIndexedDBDriver(dbName),
+			tables: { ...MEMORY_TABLES, sketches: MEMORY_SKETCH_TABLE },
+			indexes: MEMORY_INDEXES,
+		})
+		const sketchKeys = await sketchDb.table('sketches').keys()
+		await sketchDb.close()
+		if (sketchKeys.length < 4) {
+			throw new Error('Expected persisted sketches in IndexedDB, got ' + sketchKeys.length)
+		}
 
 		const reopened = createMemory({ driver: createIndexedDBDriver(dbName) })
 		const reopenedRecall = await reopened.recall({ subjects: ['alice'] })
@@ -453,6 +564,10 @@ async function runProof() {
 		}
 		if ('retired' in reopenedRecall.edges[0]) {
 			throw new Error('Expected reopened reactivated edge to omit retired')
+		}
+		const reopenedSearch = await reopened.search({ text: 'alice knows' })
+		if (reopenedSearch.matches.length === 0) {
+			throw new Error('Expected reopened IndexedDB search to return persisted matches')
 		}
 		await reopened.destroy()
 		return { passed: true, details: 'ok' }

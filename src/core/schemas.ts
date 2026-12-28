@@ -7,7 +7,7 @@ import {
 	optionalShape,
 	stringShape,
 } from '@orkestrel/contract'
-import { MEMORY_CLAIM_STATUSES, MEMORY_EDGE_STATUSES } from './constants.js'
+import { MEMORY_CLAIM_STATUSES, MEMORY_EDGE_STATUSES, MEMORY_SEARCH_TARGETS } from './constants.js'
 
 /** Defines the seven-table relational schema passed to `@orkestrel/database` when opening memory storage. */
 export const MEMORY_TABLES = Object.freeze({
@@ -66,6 +66,18 @@ export const MEMORY_TABLES = Object.freeze({
 		version: integerShape({ min: 1 }),
 	}),
 }) satisfies TableMap
+
+/** Defines the derived sketch table schema persisted alongside {@link MEMORY_TABLES} without altering {@link MemorySnapshot}. */
+export const MEMORY_SKETCH_TABLE = Object.freeze({
+	id: stringShape({ min: 1 }),
+	target: literalShape(MEMORY_SEARCH_TARGETS),
+	subject: stringShape({ min: 1 }),
+	field: stringShape({ min: 0 }),
+	value: stringShape({ min: 0 }),
+	simhashLo: integerShape({ min: 0 }),
+	simhashHi: integerShape({ min: 0 }),
+	vector: stringShape({ min: 0 }),
+})
 
 /** Defines the secondary database indexes declared for {@link MEMORY_TABLES}. */
 export const MEMORY_INDEXES: IndexMap = Object.freeze({

@@ -1,4 +1,5 @@
 import type { FieldPath, Guard } from '@orkestrel/contract'
+import type { TextVectorizerInterface } from '@orkestrel/intake'
 import type {
 	MemoryArtifact,
 	MemoryArtifactInput,
@@ -17,6 +18,9 @@ import type {
 	MemoryGround,
 	MemoryRecall,
 	MemoryRevisionInput,
+	MemorySearchQuery,
+	MemorySearchTarget,
+	MemorySearchZone,
 	MemorySnapshot,
 	MemorySupport,
 	MemoryWatermark,
@@ -24,17 +28,29 @@ import type {
 import {
 	arrayOf,
 	canonicalStringify,
+	holds,
 	isBoolean,
+	isFunction,
+	isInstance,
 	isJSONValue,
 	isNonEmptyString,
+	isNonNegativeInteger,
 	isNonNegativeNumber,
+	isObject,
 	isSafeInteger,
 	literalOf,
 	recordOf,
 	unionOf,
 	whereOf,
 } from '@orkestrel/contract'
-import { MEMORY_CLAIM_STATUSES, MEMORY_EDGE_STATUSES, MEMORY_ERROR_CODES } from './constants.js'
+import {
+	MAXIMUM_MEMORY_LIMIT,
+	MEMORY_CLAIM_STATUSES,
+	MEMORY_EDGE_STATUSES,
+	MEMORY_ERROR_CODES,
+	MEMORY_SEARCH_TARGETS,
+	MEMORY_SEARCH_ZONES,
+} from './constants.js'
 
 /**
  * Determines whether a value names one of the closed {@link MemoryErrorCode} values.
@@ -67,6 +83,77 @@ export const isMemoryErrorCode: Guard<MemoryErrorCode> = literalOf(...MEMORY_ERR
  * ```
  */
 export const isMemoryClaimStatus: Guard<MemoryClaimStatus> = literalOf(...MEMORY_CLAIM_STATUSES)
+
+/**
+ * Determines whether a value names one of the closed {@link MemorySearchTarget} values.
+ *
+ * @param value - The value to test
+ * @returns True if `value` is a {@link MemorySearchTarget}; false otherwise
+ */
+export const isMemorySearchTarget: Guard<MemorySearchTarget> = literalOf(...MEMORY_SEARCH_TARGETS)
+
+/**
+ * Determines whether a value names one of the closed {@link MemorySearchZone} values.
+ *
+ * @param value - The value to test
+ * @returns True if `value` is a {@link MemorySearchZone}; false otherwise
+ */
+export const isMemorySearchZone: Guard<MemorySearchZone> = literalOf(...MEMORY_SEARCH_ZONES)
+
+/**
+ * Determines whether a value implements {@link TextVectorizerInterface} with a positive integer dimension.
+ *
+ * @param value - The value to test
+ * @returns True if `value` exposes a positive integer `dimension` and callable `encode`; false otherwise
+ */
+export function isTextVectorizer(value: unknown): value is TextVectorizerInterface {
+	return holds(() => {
+		if (!isObject(value)) return false
+		const dimension: unknown = Reflect.get(value, 'dimension')
+		const encode: unknown = Reflect.get(value, 'encode')
+		const coverage: unknown = Reflect.get(value, 'coverage')
+		return (
+			isNonNegativeInteger(dimension) &&
+			dimension >= 1 &&
+			isFunction(encode) &&
+			(coverage === undefined || isFunction(coverage))
+		)
+	})
+}
+
+/**
+ * Determines whether a value satisfies {@link MemorySearchQuery}.
+ *
+ * @param value - The value to test
+ * @returns True if `value` carries valid search text, optional bounds, zones, and signal; false otherwise
+ */
+export function isMemorySearchQuery(value: unknown): value is MemorySearchQuery {
+	return holds(() => {
+		if (!isObject(value) || Array.isArray(value)) return false
+		const proto: unknown = Object.getPrototypeOf(value)
+		if (proto !== Object.prototype && proto !== null) return false
+		const allowed = new Set(['text', 'limit', 'floor', 'zones', 'signal'])
+		for (const key of Reflect.ownKeys(value)) {
+			if (typeof key !== 'string' || !allowed.has(key)) return false
+		}
+		const text: unknown = Reflect.get(value, 'text')
+		if (!isNonEmptyString(text) || !text.isWellFormed()) return false
+		const limit: unknown = Reflect.get(value, 'limit')
+		if (
+			limit !== undefined &&
+			(!isNonNegativeInteger(limit) || limit < 1 || limit > MAXIMUM_MEMORY_LIMIT)
+		) {
+			return false
+		}
+		const floor: unknown = Reflect.get(value, 'floor')
+		if (floor !== undefined && (!isNonNegativeNumber(floor) || floor > 1)) return false
+		const zones: unknown = Reflect.get(value, 'zones')
+		if (zones !== undefined && !arrayOf(isMemorySearchZone)(zones)) return false
+		const signal: unknown = Reflect.get(value, 'signal')
+		if (signal !== undefined && !isInstance(signal, AbortSignal)) return false
+		return true
+	})
+}
 
 /**
  * Determines whether a value names one of the closed {@link MemoryEdgeStatus} values.

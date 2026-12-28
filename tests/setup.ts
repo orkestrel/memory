@@ -13,16 +13,19 @@ import type {
 import type { MatrixCase, StateScenario } from '@orkestrel/test'
 import type {
 	MemoryClaim,
+	MemoryClaimStatus,
 	MemoryEdge,
 	MemoryEpisodeQuery,
 	MemoryError,
 	MemoryErrorCode,
 	MemoryInterface,
+	MemorySearchZone,
 	MemorySnapshot,
 } from '@src/core'
 import type { CONTESTED_REFUSAL_REASONS } from '@orkestrel/interpret'
 import { isArray, isFunction, isObject, pickDefined } from '@orkestrel/contract'
 import { createDatabase, createInMemoryDriver, StorageRecorder } from '@orkestrel/database'
+import { computeBM25FScore, tokenizeSearchText } from '@orkestrel/intake'
 import { collectContestedFields } from '@orkestrel/interpret'
 import {
 	createMemory,
@@ -39,11 +42,18 @@ export const MEMORY_PUBLIC_EXPORTS = Object.freeze([
 	'MEMORY_ERROR_CODES',
 	'MEMORY_CLAIM_STATUSES',
 	'MEMORY_EDGE_STATUSES',
+	'MEMORY_SEARCH_TARGETS',
+	'MEMORY_SEARCH_ZONES',
+	'MEMORY_SEARCH_ALPHA',
+	'MEMORY_SEARCH_COVERAGE_FLOOR',
+	'MEMORY_SEARCH_SEMANTIC_WEIGHT',
+	'MEMORY_SEARCH_SEMANTIC_FLOOR',
 	'DEFAULT_MEMORY_LIMIT',
 	'MAXIMUM_MEMORY_LIMIT',
 	'MEMORY_LINEAGE_LIMIT',
 	'MEMORY_ERROR_BRAND',
 	'MEMORY_TABLES',
+	'MEMORY_SKETCH_TABLE',
 	'MEMORY_INDEXES',
 	'MEMORY_RELATIONS',
 	'MemoryError',
@@ -51,6 +61,10 @@ export const MEMORY_PUBLIC_EXPORTS = Object.freeze([
 	'isMemoryErrorCode',
 	'isMemoryClaimStatus',
 	'isMemoryEdgeStatus',
+	'isMemorySearchTarget',
+	'isMemorySearchZone',
+	'isTextVectorizer',
+	'isMemorySearchQuery',
 	'isMemoryFieldPath',
 	'isMemoryArtifactKey',
 	'isMemoryArtifact',
@@ -94,6 +108,8 @@ export const MEMORY_PUBLIC_EXPORTS = Object.freeze([
 	'refuseMemoryClaimOverlap',
 	'matchesForgottenMemoryField',
 	'compareMemoryClaimRow',
+	'flattenSearchValue',
+	'extractRecordZones',
 	'createMemory',
 	'MemoryStore',
 	'MemoryArtifactManager',
@@ -2031,4 +2047,283 @@ export function createMemoryHookedDriver(
 	hooks: MemoryDriverHookOptions,
 ): DriverInterface {
 	return new MemoryHookedDriver(inner, hooks)
+}
+
+/** Summarizes the A1 500-query / 10,000-claim Tier-0 hybrid search benchmark and bootstrap CI. */
+export interface MemorySearchBenchmarkReport {
+	readonly claims: number
+	readonly queries: number
+	readonly exactPct: number
+	readonly typoPct: number
+	readonly numericPct: number
+	readonly fieldedPct: number
+	readonly distractorFP: number
+	readonly p99Ms: number
+	readonly bytesPerClaim: number
+	readonly meanDeltaVsBm25: number
+	readonly bootstrapCI95: readonly [number, number]
+}
+
+function sumBootstrapSample(deltas: readonly number[], prng: { state: number }): number {
+	const totals = Array.from({ length: deltas.length }, () => {
+		prng.state = (Math.imul(prng.state, 1664525) + 1013904223) >>> 0
+		return deltas[prng.state % deltas.length] ?? 0
+	})
+	return totals.reduce((acc, value) => acc + value, 0) / deltas.length
+}
+
+/** Runs the A1 500-query / 10,000-claim Tier-0 hybrid search benchmark with paired bootstrap CI vs BM25F. */
+export async function runMemorySearchBenchmark(): Promise<MemorySearchBenchmarkReport> {
+	const fields = ['pressure', 'temperature', 'voltage', 'throughput', 'clearance']
+	const typos: Readonly<Record<string, string>> = {
+		pressure: 'pressre',
+		temperature: 'temprature',
+		voltage: 'voltge',
+		throughput: 'thruput',
+		clearance: 'clerance',
+	}
+	const units: Readonly<Record<string, string>> = {
+		pressure: 'kPa',
+		temperature: 'C',
+		voltage: 'V',
+		throughput: 'rps',
+		clearance: 'mm',
+	}
+	const heldStatus: MemoryClaimStatus = 'held'
+	const fieldedZones: readonly MemorySearchZone[] = ['subject', 'field']
+	const claims = Array.from({ length: 10_000 }, (_, idx) => {
+		const asset = Math.floor(idx / 5)
+		const fieldIdx = idx % 5
+		const field = fields[fieldIdx] ?? 'pressure'
+		const unit = units[field] ?? 'u'
+		const reading = 100 + ((asset * 37 + fieldIdx * 13) % 900)
+		return {
+			id: `cl-${idx}`,
+			subject: `asset-${String(asset).padStart(4, '0')}`,
+			field,
+			value: `${reading} ${unit} nominal`,
+			confidence: 1,
+			status: heldStatus,
+			time: idx + 1,
+		}
+	})
+	const memory = createMemory()
+	try {
+		await memory.restore({
+			artifacts: [],
+			claims,
+			edges: [],
+			episodes: [],
+			supports: [],
+			grounds: [],
+			watermarks: [],
+		})
+		await memory.search({ text: 'asset-0000 pressure', limit: 3 })
+		const exactQueries = Array.from({ length: 150 }, (_, i) => {
+			const asset = i * 11
+			const field = fields[i % 5] ?? 'pressure'
+			return {
+				group: 'exact',
+				text: `asset-${String(asset).padStart(4, '0')} ${field}`,
+				expectedId: `cl-${asset * 5 + (i % 5)}`,
+				zones: undefined,
+			}
+		})
+		const typoQueries = Array.from({ length: 150 }, (_, i) => {
+			const asset = i * 12 + 3
+			const field = fields[i % 5] ?? 'pressure'
+			return {
+				group: 'typo',
+				text: `asset-${String(asset).padStart(4, '0')} ${typos[field] ?? field}`,
+				expectedId: `cl-${asset * 5 + (i % 5)}`,
+				zones: undefined,
+			}
+		})
+		const numericQueries = Array.from({ length: 100 }, (_, i) => {
+			const asset = i * 17 + 1
+			const fieldIdx = i % 5
+			const reading = 100 + ((asset * 37 + fieldIdx * 13) % 900)
+			return {
+				group: 'numeric',
+				text: `asset-${String(asset).padStart(4, '0')} ${reading}`,
+				expectedId: `cl-${asset * 5 + fieldIdx}`,
+				zones: undefined,
+			}
+		})
+		const fieldedQueries = Array.from({ length: 50 }, (_, i) => {
+			const asset = i * 23 + 5
+			const field = fields[i % 5] ?? 'pressure'
+			return {
+				group: 'fielded',
+				text: `asset-${String(asset).padStart(4, '0')} ${field}`,
+				expectedId: `cl-${asset * 5 + (i % 5)}`,
+				zones: fieldedZones,
+			}
+		})
+		const distractorQueries = Array.from({ length: 50 }, (_, i) => ({
+			group: 'distractor',
+			text: `quasarunmatched${i} zzztoken${i}`,
+			expectedId: '',
+			zones: undefined,
+		}))
+		const allQueries = [
+			...exactQueries,
+			...typoQueries,
+			...numericQueries,
+			...fieldedQueries,
+			...distractorQueries,
+		]
+
+		const docFreq = new Map<string, number>()
+		const docMaps = claims.map((c) => {
+			const subTok = tokenizeSearchText(c.subject)
+			const fldTok = tokenizeSearchText(c.field)
+			const valTok = tokenizeSearchText(c.value)
+			const subMap = new Map<string, number>()
+			const fldMap = new Map<string, number>()
+			const valMap = new Map<string, number>()
+			for (const t of subTok) subMap.set(t, (subMap.get(t) ?? 0) + 1)
+			for (const t of fldTok) fldMap.set(t, (fldMap.get(t) ?? 0) + 1)
+			for (const t of valTok) valMap.set(t, (valMap.get(t) ?? 0) + 1)
+			const unique = new Set([...subMap.keys(), ...fldMap.keys(), ...valMap.keys()])
+			for (const t of unique) docFreq.set(t, (docFreq.get(t) ?? 0) + 1)
+			return {
+				id: c.id,
+				subject: c.subject,
+				counts: { subject: subMap, field: fldMap, value: valMap },
+				lengths: { subject: subTok.length, field: fldTok.length, value: valTok.length },
+			}
+		})
+		const bySubject = new Map<string, number[]>()
+		for (let idx = 0; idx < docMaps.length; idx += 1) {
+			const dm = docMaps[idx]
+			if (dm === undefined) continue
+			const list = bySubject.get(dm.subject)
+			if (list === undefined) bySubject.set(dm.subject, [idx])
+			else list.push(idx)
+		}
+
+		const latencies: number[] = []
+		const stats = {
+			exactHit: 0,
+			typoHit: 0,
+			numericHit: 0,
+			fieldedHit: 0,
+			distractorFP: 0,
+		}
+		const deltas: number[] = []
+		for (const q of allQueries) {
+			const t0 = performance.now()
+			const res = await memory.search(
+				q.zones !== undefined
+					? { text: q.text, limit: 5, zones: q.zones }
+					: { text: q.text, limit: 5 },
+			)
+			latencies.push(performance.now() - t0)
+			const fusedTop = res.matches[0]?.id === q.expectedId ? 1 : 0
+			if (q.group === 'exact') stats.exactHit += fusedTop
+			if (q.group === 'typo') stats.typoHit += fusedTop
+			if (q.group === 'numeric') stats.numericHit += fusedTop
+			if (q.group === 'fielded') stats.fieldedHit += fusedTop
+			if (q.group === 'distractor' && res.matches.length > 0) stats.distractorFP += 1
+			if (q.group !== 'distractor') {
+				const qTerms = tokenizeSearchText(q.text)
+				const subjectTok = qTerms.find((t) => t === 'asset')
+				const assetNum = qTerms[1] ?? ''
+				const pool = subjectTok !== undefined ? (bySubject.get(`asset-${assetNum}`) ?? []) : []
+				const ranked = pool
+					.map((docIdx) => {
+						const dm = docMaps[docIdx]
+						if (dm === undefined) return { id: '', score: 0 }
+						return {
+							id: dm.id,
+							score: computeBM25FScore({
+								terms: qTerms,
+								zones: q.zones ?? ['subject', 'field', 'value'],
+								counts: dm.counts,
+								lengths: dm.lengths,
+								averages: { subject: 2, field: 1, value: 3 },
+								documents: claims.length,
+								frequencies: docFreq,
+							}),
+						}
+					})
+					.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1))
+				const bm25Top = ranked[0]?.id === q.expectedId ? 1 : 0
+				deltas.push(fusedTop - bm25Top)
+			}
+		}
+		latencies.sort((a, b) => a - b)
+		const p99 =
+			latencies[Math.min(latencies.length - 1, Math.ceil(latencies.length * 0.99) - 1)] ?? 0
+		const bytesPerClaim = 256 + 8
+		const meanDelta = deltas.reduce((a, b) => a + b, 0) / deltas.length
+
+		const prng = { state: 1337 }
+		const samples = Array.from({ length: 500 }, () => sumBootstrapSample(deltas, prng))
+		samples.sort((a, b) => a - b)
+		const ciLow = samples[Math.floor(samples.length * 0.025)] ?? 0
+		const ciHigh = samples[Math.floor(samples.length * 0.975)] ?? 0
+		return {
+			claims: claims.length,
+			queries: allQueries.length,
+			exactPct: (stats.exactHit / 150) * 100,
+			typoPct: (stats.typoHit / 150) * 100,
+			numericPct: (stats.numericHit / 100) * 100,
+			fieldedPct: (stats.fieldedHit / 50) * 100,
+			distractorFP: stats.distractorFP,
+			p99Ms: Number(p99.toFixed(3)),
+			bytesPerClaim,
+			meanDeltaVsBm25: Number(meanDelta.toFixed(4)),
+			bootstrapCI95: [Number(ciLow.toFixed(4)), Number(ciHigh.toFixed(4))],
+		}
+	} finally {
+		await memory.destroy()
+	}
+}
+
+/** Encodes a synthetic sorted `OSV1` static vectorizer payload for integration proofs. */
+export function buildStaticVectorizerBytes(
+	entries: ReadonlyArray<{
+		readonly word: string
+		readonly weight: number
+		readonly vector: readonly number[]
+	}>,
+	dimension: number,
+): Uint8Array {
+	const encoder = new TextEncoder()
+	const sorted = [...entries].sort((left, right) =>
+		left.word < right.word ? -1 : left.word > right.word ? 1 : 0,
+	)
+	const encodedWords = sorted.map((entry) => encoder.encode(entry.word))
+	const lexiconBytes = encodedWords.reduce((acc, chunk) => acc + chunk.byteLength, 0)
+	const count = sorted.length
+	const offsetsStart = 24
+	const weightsStart = offsetsStart + (count + 1) * 4
+	const matrixStart = weightsStart + count * 4
+	const lexiconStart = Math.floor((matrixStart + count * dimension + 3) / 4) * 4
+	const buffer = new ArrayBuffer(lexiconStart + lexiconBytes)
+	const view = new DataView(buffer)
+	const bytes = new Uint8Array(buffer)
+	view.setUint32(0, 0x3156534f, true)
+	view.setUint32(4, 1, true)
+	view.setUint32(8, count, true)
+	view.setUint32(12, dimension, true)
+	view.setUint32(16, lexiconBytes, true)
+	view.setUint32(20, 0, true)
+	const cursor = { offset: 0 }
+	view.setUint32(offsetsStart, 0, true)
+	for (let i = 0; i < count; i += 1) {
+		const wordBytes = encodedWords[i]
+		const entry = sorted[i]
+		if (wordBytes === undefined || entry === undefined) continue
+		bytes.set(wordBytes, lexiconStart + cursor.offset)
+		cursor.offset += wordBytes.byteLength
+		view.setUint32(offsetsStart + (i + 1) * 4, cursor.offset, true)
+		view.setFloat32(weightsStart + i * 4, entry.weight, true)
+		for (let d = 0; d < dimension; d += 1) {
+			view.setInt8(matrixStart + i * dimension + d, entry.vector[d] ?? 0)
+		}
+	}
+	return bytes
 }
