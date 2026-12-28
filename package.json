@@ -73,12 +73,12 @@
 		"prepublishOnly": "npm run format:check && npm run lint:check && npm run check && npm run build && npm test && npm run test:distribution -- --mode release"
 	},
 	"dependencies": {
-		"@orkestrel/codec": "^0.0.21",
-		"@orkestrel/contract": "^0.0.33",
-		"@orkestrel/database": "^0.0.40",
-		"@orkestrel/emitter": "^0.0.25",
-		"@orkestrel/intake": "^0.0.5",
-		"@orkestrel/relation": "^0.0.39"
+		"@orkestrel/codec": "^0.0.22",
+		"@orkestrel/contract": "^0.0.34",
+		"@orkestrel/database": "^0.0.41",
+		"@orkestrel/emitter": "^0.0.26",
+		"@orkestrel/intake": "^0.0.6",
+		"@orkestrel/relation": "^0.0.40"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.61.2",
@@ -86,10 +86,10 @@
 		"@orkestrel/guide": "^0.0.46",
 		"@orkestrel/interpret": "^0.0.58",
 		"@orkestrel/probe": "^0.0.42",
-		"@orkestrel/scaffold": "^0.0.178",
-		"@orkestrel/test": "^0.0.70",
+		"@orkestrel/scaffold": "^0.0.180",
+		"@orkestrel/test": "^0.0.71",
 		"@types/node": "^24.19.5",
-		"oxfmt": "^0.84.0",
+		"oxfmt": "^0.85.0",
 		"oxlint": "1.96.0",
 		"tla": "0.0.22",
 		"typescript": "^7.1.2",
