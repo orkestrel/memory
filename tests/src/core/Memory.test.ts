@@ -1,6 +1,14 @@
+import { decodeBase64, encodeBase64 } from '@orkestrel/codec'
+import { comparePrimitives } from '@orkestrel/contract'
 import { createInMemoryDriver } from '@orkestrel/database'
 import { computeSearchCoverage, createStaticVectorizer } from '@orkestrel/intake'
 import { createSignal } from '@orkestrel/test'
+import {
+	compareVectorMatches,
+	computeInt8SlabDot,
+	computeVectorNorm,
+	VECTOR_MAX_INT8_DIMENSION,
+} from '@orkestrel/vector'
 import { createMemory, isMemorySnapshot, MEMORY_SEARCH_ALPHA, recallToSubject } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
@@ -817,6 +825,199 @@ describe('memory facade', () => {
 			expect((await plainMem.search({ text: 'absentword' })).matches).toEqual([])
 		} finally {
 			await plainMem.destroy()
+		}
+	})
+
+	it('matches prior inline cosine and tie-break ordering bit-for-bit under Object.is', () => {
+		const cases: ReadonlyArray<{
+			readonly name: string
+			readonly left: Int8Array
+			readonly right: Int8Array
+		}> = [
+			{
+				name: 'positive',
+				left: new Int8Array([127, -63, 18, 0, 44, -127, 7, 91, 3]),
+				right: new Int8Array([120, -50, 22, 5, 40, -100, 11, 88, 2]),
+			},
+			{
+				name: 'negative-clamped',
+				left: new Int8Array([127, 64, -32, 16]),
+				right: new Int8Array([-127, -64, 32, -16]),
+			},
+			{
+				name: 'zero-left',
+				left: new Int8Array([0, 0, 0, 0]),
+				right: new Int8Array([12, -34, 56, -78]),
+			},
+			{
+				name: 'zero-right',
+				left: new Int8Array([12, -34, 56, -78]),
+				right: new Int8Array([0, 0, 0, 0]),
+			},
+			{
+				name: 'orthogonal-minus-zero',
+				left: new Int8Array([127, 0, 0, 0]),
+				right: new Int8Array([0, -127, 0, 0]),
+			},
+		]
+		for (const sample of cases) {
+			const dim = sample.left.length
+			const slab = new Int8Array(dim * 2)
+			slab.set(sample.right, dim)
+			const acc = { queryNormSq: 0, dot: 0, rightNormSq: 0 }
+			for (let k = 0; k < dim; k += 1) {
+				const a = sample.left[k] ?? 0
+				const b = slab[dim + k] ?? 0
+				acc.queryNormSq += a * a
+				acc.dot += a * b
+				acc.rightNormSq += b * b
+			}
+			const oldCosine =
+				acc.queryNormSq === 0 || acc.rightNormSq === 0
+					? 0
+					: Math.max(0, acc.dot / (Math.sqrt(acc.queryNormSq) * Math.sqrt(acc.rightNormSq)))
+			const newQueryNorm = computeVectorNorm(sample.left)
+			const newDot = newQueryNorm === 0 ? 0 : computeInt8SlabDot(sample.left, 0, slab, dim, dim)
+			const newRightNormSq = newQueryNorm === 0 ? 0 : computeInt8SlabDot(slab, dim, slab, dim, dim)
+			const newCosine =
+				newQueryNorm === 0 || newRightNormSq === 0
+					? 0
+					: Math.max(0, newDot / (newQueryNorm * Math.sqrt(newRightNormSq)))
+			expect(Object.is(newDot === 0 ? 0 : newDot, newDot)).toBe(true)
+			expect(Object.is(newCosine, oldCosine)).toBe(true)
+			expect(Object.is(newCosine, 0) || newCosine > 0).toBe(true)
+		}
+		const matchFixtures = [
+			{ id: 'c', score: 0.5, coverage: 0.5 },
+			{ id: 'a', score: 0.5, coverage: 1 },
+			{ id: 'b', score: 0.5, coverage: 0.5 },
+			{ id: 'd', score: 0.9, coverage: 0 },
+		]
+		const inlineSorted = [...matchFixtures].sort(
+			(left, right) =>
+				right.score - left.score ||
+				right.coverage - left.coverage ||
+				comparePrimitives(left.id, right.id),
+		)
+		const vectorSorted = [...matchFixtures].sort(compareVectorMatches)
+		expect(vectorSorted.map((entry) => entry.id)).toEqual(inlineSorted.map((entry) => entry.id))
+		expect(vectorSorted.map((entry) => entry.id)).toEqual(['d', 'a', 'b', 'c'])
+	})
+
+	it('rejects -128 and oversized dimensions with MemoryError(VALUE) and re-encodes corrupt persisted sketches', async () => {
+		const neg128Mem = createMemory({
+			vectorizer: {
+				dimension: 4,
+				encode: () => new Int8Array([-128, 0, 0, 0]),
+			},
+		})
+		try {
+			await neg128Mem.claims.add({ subject: 'bay-neg', field: 'pressure', value: 10 })
+			await expectMemoryErrorCode(() => neg128Mem.search({ text: 'bay-neg' }), 'VALUE')
+		} finally {
+			await neg128Mem.destroy()
+		}
+
+		const oversizedDim = VECTOR_MAX_INT8_DIMENSION + 1
+		const oversizedMem = createMemory({
+			vectorizer: {
+				dimension: oversizedDim,
+				encode: () => new Int8Array(oversizedDim),
+			},
+		})
+		try {
+			await oversizedMem.claims.add({ subject: 'bay-big', field: 'pressure', value: 10 })
+			await expectMemoryErrorCode(() => oversizedMem.search({ text: 'bay-big' }), 'VALUE')
+		} finally {
+			await oversizedMem.destroy()
+		}
+
+		const sharedDriver = createInMemoryDriver()
+		const encodeCalls = { count: 0 }
+		const healthyMem = createMemory({
+			driver: sharedDriver,
+			vectorizer: {
+				dimension: 4,
+				encode: (text) => {
+					encodeCalls.count += 1
+					return new Int8Array(text.includes('valve') ? [100, 0, 0, 0] : [0, 100, 0, 0])
+				},
+			},
+		})
+		try {
+			await healthyMem.claims.add({ subject: 'valve-1', field: 'status', value: 'ok' })
+			const initial = await healthyMem.search({ text: 'valve-1' })
+			expect(initial.matches[0]?.subject).toBe('valve-1')
+			const corruptKeys: string[] = []
+			const corruptRows: Array<Record<string, string | number>> = []
+			const badBytes = new Int8Array([-128, 0, 0, 0])
+			const encodedBad = encodeBase64(
+				new Uint8Array(badBytes.buffer, badBytes.byteOffset, badBytes.byteLength),
+			)
+			for await (const row of sharedDriver.scan('sketches')) {
+				const id = row['id']
+				const target = row['target']
+				const subject = row['subject']
+				const field = row['field']
+				const value = row['value']
+				if (
+					typeof id !== 'string' ||
+					typeof target !== 'string' ||
+					typeof subject !== 'string' ||
+					typeof field !== 'string' ||
+					typeof value !== 'string'
+				) {
+					throw new Error('Unexpected sketch row shape while planting -128 corruption')
+				}
+				corruptKeys.push(id)
+				corruptRows.push({
+					id,
+					target,
+					subject,
+					field,
+					value,
+					simhashLo: 0,
+					simhashHi: 0,
+					vector: encodedBad,
+				})
+			}
+			expect(corruptKeys.length).toBe(1)
+			await sharedDriver.write('sketches', corruptKeys, corruptRows)
+		} finally {
+			await healthyMem.destroy()
+		}
+
+		const reloaded = createMemory({
+			driver: sharedDriver,
+			vectorizer: {
+				dimension: 4,
+				encode: (text) => {
+					encodeCalls.count += 1
+					return new Int8Array(text.includes('valve') ? [100, 0, 0, 0] : [0, 100, 0, 0])
+				},
+			},
+		})
+		try {
+			const callsBefore = encodeCalls.count
+			const repaired = await reloaded.search({ text: 'valve-1' })
+			expect(repaired.matches[0]?.subject).toBe('valve-1')
+			expect(encodeCalls.count).toBeGreaterThan(callsBefore)
+			const counts = { remainingNeg128: 0 }
+			for await (const row of sharedDriver.scan('sketches')) {
+				const vecText = row['vector']
+				if (typeof vecText !== 'string') {
+					throw new Error('Expected persisted sketch vector string')
+				}
+				const bytes = decodeBase64(vecText)
+				if (bytes === undefined) {
+					throw new Error('Expected valid base64 in persisted sketch vector')
+				}
+				const vec = new Int8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+				counts.remainingNeg128 += vec.some((value) => value < -127) ? 1 : 0
+			}
+			expect(counts.remainingNeg128).toBe(0)
+		} finally {
+			await reloaded.destroy()
 		}
 	})
 })

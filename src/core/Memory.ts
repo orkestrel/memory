@@ -59,6 +59,13 @@ import {
 	tokenizeSearchText,
 } from '@orkestrel/intake'
 import {
+	compareVectorMatches,
+	computeInt8SlabDot,
+	computeVectorNorm,
+	VECTOR_INT8_MAX,
+	VECTOR_MAX_INT8_DIMENSION,
+} from '@orkestrel/vector'
+import {
 	captureMemorySnapshot,
 	cloneMemoryArtifactInput,
 	cloneMemoryClaimInput,
@@ -558,12 +565,8 @@ export class Memory implements MemoryInterface {
 					state.candCount += 1
 				}
 			}
-			let queryNormSq = 0
 			const dim = index.dimension
-			for (let k = 0; k < dim; k += 1) {
-				const a = queryVec[k] ?? 0
-				queryNormSq += a * a
-			}
+			const queryNorm = computeVectorNorm(queryVec)
 			const scored: Array<{
 				readonly id: string
 				readonly target: MemorySearchTarget
@@ -583,18 +586,13 @@ export class Memory implements MemoryInterface {
 				const rawBm25 = marks[docIdx] === stamp ? (scores[docIdx] ?? 0) : 0
 				const normBm25 = state.maxBm25 > 0 ? rawBm25 / state.maxBm25 : 0
 				const baseOffset = docIdx * dim
-				let dot = 0
-				let normRightSq = 0
-				for (let k = 0; k < dim; k += 1) {
-					const a = queryVec[k] ?? 0
-					const bVal = vectors[baseOffset + k] ?? 0
-					dot += a * bVal
-					normRightSq += bVal * bVal
-				}
+				const dot = queryNorm === 0 ? 0 : computeInt8SlabDot(queryVec, 0, vectors, baseOffset, dim)
+				const normRightSq =
+					queryNorm === 0 ? 0 : computeInt8SlabDot(vectors, baseOffset, vectors, baseOffset, dim)
 				const cosine =
-					queryNormSq === 0 || normRightSq === 0
+					queryNorm === 0 || normRightSq === 0
 						? 0
-						: Math.max(0, dot / (Math.sqrt(queryNormSq) * Math.sqrt(normRightSq)))
+						: Math.max(0, dot / (queryNorm * Math.sqrt(normRightSq)))
 				const score = semanticOnly
 					? semanticWeight * cosine
 					: bm25Weight * normBm25 + semanticWeight * cosine
@@ -608,12 +606,7 @@ export class Memory implements MemoryInterface {
 					coverage,
 				})
 			}
-			scored.sort(
-				(left, right) =>
-					right.score - left.score ||
-					right.coverage - left.coverage ||
-					comparePrimitives(left.id, right.id),
-			)
+			scored.sort(compareVectorMatches)
 			const top = scored.slice(0, cap)
 			const matches: MemorySearchMatch[] = top.map((entry, idx) => ({
 				id: entry.id,
@@ -886,12 +879,24 @@ export class Memory implements MemoryInterface {
 	}
 
 	#encodeVector(text: string, dimension: number, idf: ReadonlyMap<string, number>): Int8Array {
+		if (dimension > VECTOR_MAX_INT8_DIMENSION) {
+			throw new MemoryError(
+				`Search vector dimension ${String(dimension)} exceeds maximum ${String(VECTOR_MAX_INT8_DIMENSION)}`,
+				{ code: 'VALUE', context: { dimension, maximum: VECTOR_MAX_INT8_DIMENSION } },
+			)
+		}
 		if (this.#vectorizer !== undefined) {
 			const encoded = this.#vectorizer.encode(text)
 			if (!(encoded instanceof Int8Array) || encoded.length !== dimension) {
 				throw new MemoryError(`Vectorizer must return Int8Array of length ${String(dimension)}`, {
 					code: 'VALUE',
 					context: { dimension, actual: encoded instanceof Int8Array ? encoded.length : undefined },
+				})
+			}
+			if (encoded.some((value) => value < -VECTOR_INT8_MAX)) {
+				throw new MemoryError('Vectorizer must return symmetric Int8Array values in -127..127', {
+					code: 'VALUE',
+					context: { dimension, minimum: -VECTOR_INT8_MAX },
 				})
 			}
 			return encoded
@@ -1207,7 +1212,12 @@ export class Memory implements MemoryInterface {
 				rawBytes === undefined
 					? undefined
 					: new Int8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
-			if (decoded !== undefined && decoded.length === dimension) {
+			if (
+				decoded !== undefined &&
+				decoded.length === dimension &&
+				decoded.length <= VECTOR_MAX_INT8_DIMENSION &&
+				!decoded.some((value) => value < -VECTOR_INT8_MAX)
+			) {
 				persisted.set(id, { lo: lo >>> 0, hi: hi >>> 0, vector: decoded })
 			}
 		}
