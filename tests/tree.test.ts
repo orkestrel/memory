@@ -37,6 +37,7 @@ import {
 	buildMemoryContractionMatrixCases,
 	buildMemoryEdgesMatrixCases,
 	buildMemoryRecallMatrixCases,
+	buildMemorySearchMatrixCases,
 	buildMemorySnapshotMatrixCases,
 	createMemoryConcurrencyContext,
 	MEMORY_ARTIFACT_EXISTING,
@@ -53,6 +54,9 @@ import {
 	MEMORY_RECALL_LIMITS,
 	MEMORY_RECALL_OVERFLOWS,
 	MEMORY_RECALL_SUBJECTS,
+	MEMORY_SEARCH_COSINES,
+	MEMORY_SEARCH_COVERAGE_MODES,
+	MEMORY_SEARCH_LEXICAL,
 	MEMORY_SNAPSHOT_LIFECYCLES,
 	MEMORY_SNAPSHOT_PAYLOADS,
 	MEMORY_SNAPSHOT_SIGNALS,
@@ -72,9 +76,10 @@ describe('memory decision and transition matrices', () => {
 	const contraction = readMatrix(MEMORY_MATRICES_DIRECTORY, 'contraction')
 	const edges = readMatrix(MEMORY_MATRICES_DIRECTORY, 'edges')
 	const recall = readMatrix(MEMORY_MATRICES_DIRECTORY, 'recall')
+	const search = readMatrix(MEMORY_MATRICES_DIRECTORY, 'search')
 	const snapshot = readMatrix(MEMORY_MATRICES_DIRECTORY, 'snapshot')
 
-	it('discovers all seven declared matrices and verifies zero structural conflicts', () => {
+	it('discovers all eight declared matrices and verifies zero structural conflicts', () => {
 		expect(listMatrices(MEMORY_MATRICES_DIRECTORY)).toEqual([
 			'artifacts',
 			'claims',
@@ -82,6 +87,7 @@ describe('memory decision and transition matrices', () => {
 			'contraction',
 			'edges',
 			'recall',
+			'search',
 			'snapshot',
 		])
 		expect(matrices.map((matrix) => matrix.scope)).toEqual([
@@ -91,6 +97,7 @@ describe('memory decision and transition matrices', () => {
 			'contraction',
 			'edges',
 			'recall',
+			'search',
 			'snapshot',
 		])
 		expect(scanMatrix(artifacts)).toEqual([])
@@ -99,6 +106,7 @@ describe('memory decision and transition matrices', () => {
 		expect(scanMatrix(contraction)).toEqual([])
 		expect(scanMatrix(edges)).toEqual([])
 		expect(scanMatrix(recall)).toEqual([])
+		expect(scanMatrix(search)).toEqual([])
 		expect(scanMatrix(snapshot)).toEqual([])
 	})
 
@@ -184,6 +192,28 @@ describe('memory decision and transition matrices', () => {
 		expect(
 			scanMatrixSpoken(snapshot, [[/\bSNAPSHOT\b/u, ['lifecycle', 'payload', 'signal']]]),
 		).toEqual([])
+
+		const searchCases = filterMatrixDistinct(await buildMemorySearchMatrixCases())
+		const searchSubjects = buildMatrixSubjects({
+			lexical: MEMORY_SEARCH_LEXICAL,
+			coverageMode: MEMORY_SEARCH_COVERAGE_MODES,
+			cosine: MEMORY_SEARCH_COSINES,
+		})
+		expect(scanMatrixUnlisted(search, 'lexical', MEMORY_SEARCH_LEXICAL)).toEqual([])
+		expect(scanMatrixUnlisted(search, 'coverageMode', MEMORY_SEARCH_COVERAGE_MODES)).toEqual([])
+		expect(scanMatrixUnlisted(search, 'cosine', MEMORY_SEARCH_COSINES)).toEqual([])
+		expect(scanMatrixCases(search, searchCases, 'today')).toEqual([])
+		expect(scanMatrixSilent(search, searchSubjects, 'strategy', 'today')).toEqual([])
+		expect(scanMatrixSilent(search, searchSubjects, 'floorGate', 'today')).toEqual([])
+		expect(scanMatrixIdle(search, searchSubjects, 'today')).toEqual([])
+		expect(
+			scanMatrixSpoken(search, [
+				[/\bmiss\b|\bhit\b/iu, ['lexical']],
+				[/\bcoverageMode\b/iu, ['coverageMode']],
+				[/\bcosine\b/iu, ['cosine']],
+				[/\bfloor\b/iu, ['cosine', 'coverageMode']],
+			]),
+		).toEqual([])
 	})
 
 	it('verifies concurrency transitions, drives live StateScenarios, and checks @orkestrel/interpret contraction', async () => {
@@ -261,6 +291,22 @@ describe('memory decision and transition matrices', () => {
 		expect(scanMatrixSpoken(ungrounded, [[/\bUnanchored\b/iu, ['reason']]]).length).toBeGreaterThan(
 			0,
 		)
+		const ungroundedSearch = replaceMatrixWhy(
+			search,
+			'search-1',
+			'miss with absent coverageMode mentions cosine floor ungrounded.',
+		)
+		expect(
+			scanMatrixSpoken(ungroundedSearch, [
+				[/\bcosine\b/iu, ['cosine']],
+				[/\bfloor\b/iu, ['cosine', 'coverageMode']],
+			]).length,
+		).toBeGreaterThan(0)
+
+		const droppedSearch = dropMatrixRow(search, 'search-5')
+		expect(
+			scanMatrixCases(droppedSearch, await buildMemorySearchMatrixCases(), 'today').length,
+		).toBeGreaterThan(0)
 	})
 })
 

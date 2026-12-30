@@ -1,6 +1,6 @@
-// Traces: src/core/MemoryStore.ts:634-638
-// Traces: src/core/MemoryStore.ts:701-707
-// Traces: src/core/MemoryStore.ts:804-822
+// Traces: src/core/MemoryStore.ts:663-685
+// Traces: src/core/MemoryStore.ts:716-745
+// Traces: src/core/MemoryStore.ts:976-999
 
 interface MemoryEmptyAbortState {
 	phase: 'idle' | 'clearing' | 'committed' | 'rolledBack'

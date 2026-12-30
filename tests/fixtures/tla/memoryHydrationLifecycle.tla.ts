@@ -1,8 +1,9 @@
-// Traces: src/core/MemoryStore.ts:853-922
+// Traces: src/core/MemoryStore.ts:1026-1064
+// Traces: src/core/MemoryStore.ts:1065-1114
 
 interface MemoryHydrationLifecycleState {
 	pendingSnapshot: 'yes' | 'no'
-	hydratePhase: 'idle' | 'running' | 'done'
+	hydratePhase: 'idle' | 'active' | 'done'
 	destroyed: 'no' | 'yes'
 	aborted: 'no' | 'yes'
 	destroyedFlag: 'no' | 'yes'
@@ -26,24 +27,24 @@ const state: MemoryHydrationLifecycleState = {
 
 export function startHydrate(): void {
 	if (state.hydratePhase !== 'idle' || state.pendingSnapshot !== 'yes') return
-	state.hydratePhase = 'running'
+	state.hydratePhase = 'active'
 	state.hydrateRuns = state.hydrateRuns === 0 ? 1 : 2
 }
 
 export function destroyDuringHydrate(): void {
-	if (state.hydratePhase !== 'running' || state.destroyed === 'yes') return
+	if (state.hydratePhase !== 'active' || state.destroyed === 'yes') return
 	state.destroyed = 'yes'
 	state.destroyedFlag = 'yes'
 }
 
 export function abortDuringHydrate(): void {
-	if (state.hydratePhase !== 'running' || state.aborted === 'yes') return
+	if (state.hydratePhase !== 'active' || state.aborted === 'yes') return
 	state.aborted = 'yes'
 	state.abortedFlag = 'yes'
 }
 
 export function finishHydrate(): void {
-	if (state.hydratePhase !== 'running') return
+	if (state.hydratePhase !== 'active') return
 	state.hydratePhase = 'done'
 	state.pendingSnapshot = 'no'
 }

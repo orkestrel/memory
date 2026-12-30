@@ -1,6 +1,6 @@
-// Traces: src/core/MemoryStore.ts:640-667
-// Traces: src/core/MemoryStore.ts:853-886
-// Traces: src/core/MemoryStore.ts:941-954
+// Traces: src/core/MemoryStore.ts:687-714
+// Traces: src/core/MemoryStore.ts:1026-1064
+// Traces: src/core/MemoryStore.ts:1133-1146
 
 interface MemoryStoreSerializationState {
 	op1: 'idle' | 'active' | 'flushing' | 'done'

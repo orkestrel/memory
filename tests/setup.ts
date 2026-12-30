@@ -22,6 +22,7 @@ import type {
 	MemorySearchZone,
 	MemorySnapshot,
 } from '@src/core'
+import type { TextVectorizerInterface } from '@orkestrel/intake'
 import type { CONTESTED_REFUSAL_REASONS } from '@orkestrel/interpret'
 import { isArray, isFunction, isObject, pickDefined } from '@orkestrel/contract'
 import { createDatabase, createInMemoryDriver, StorageRecorder } from '@orkestrel/database'
@@ -118,6 +119,15 @@ export const MEMORY_PUBLIC_EXPORTS = Object.freeze([
 	'MemoryEpisodeManager',
 	'Memory',
 ] as const)
+
+/** Lists the BM25F hit catalog used in `tests/fixtures/matrices/search.md`. */
+export const MEMORY_SEARCH_LEXICAL = Object.freeze(['miss', 'hit'] as const)
+
+/** Lists the coverage gating modes used in `tests/fixtures/matrices/search.md`. */
+export const MEMORY_SEARCH_COVERAGE_MODES = Object.freeze(['absent', 'low', 'high'] as const)
+
+/** Lists the cosine similarity bands used in `tests/fixtures/matrices/search.md`. */
+export const MEMORY_SEARCH_COSINES = Object.freeze(['zero', 'below', 'above'] as const)
 
 /** Lists the ordered state catalog used in `tests/fixtures/matrices/claims.md`. */
 export const MEMORY_CLAIM_STATES = Object.freeze([
@@ -2326,4 +2336,72 @@ export function buildStaticVectorizerBytes(
 		}
 	}
 	return bytes
+}
+
+function encodeSearchMatrixVector(
+	text: string,
+	cosine: (typeof MEMORY_SEARCH_COSINES)[number],
+): Int8Array {
+	if (cosine === 'zero') return new Int8Array([0, 0, 0, 0])
+	const isQuery = text === 'valve' || text === 'zephyr'
+	if (cosine === 'below') {
+		return isQuery ? new Int8Array([100, 0, 0, 0]) : new Int8Array([50, 100, 0, 0])
+	}
+	return isQuery ? new Int8Array([100, 0, 0, 0]) : new Int8Array([100, 20, 0, 0])
+}
+
+function buildSearchMatrixVectorizer(
+	coverageMode: (typeof MEMORY_SEARCH_COVERAGE_MODES)[number],
+	cosine: (typeof MEMORY_SEARCH_COSINES)[number],
+): TextVectorizerInterface {
+	if (coverageMode === 'absent') {
+		return { dimension: 4, encode: (text: string) => encodeSearchMatrixVector(text, cosine) }
+	}
+	return {
+		dimension: 4,
+		encode: (text: string) => encodeSearchMatrixVector(text, cosine),
+		coverage: (): number => (coverageMode === 'low' ? 0.25 : 1),
+	}
+}
+
+/** Evaluates every active combination in `search.md` against live `Memory.search()`. */
+export async function buildMemorySearchMatrixCases(): Promise<readonly MatrixCase[]> {
+	const cases: MatrixCase[] = []
+	for (const lexical of MEMORY_SEARCH_LEXICAL) {
+		for (const coverageMode of MEMORY_SEARCH_COVERAGE_MODES) {
+			for (const cosine of MEMORY_SEARCH_COSINES) {
+				const memory = createMemory({
+					vectorizer: buildSearchMatrixVectorizer(coverageMode, cosine),
+				})
+				try {
+					await memory.claims.add({ subject: 'valve-17', field: 'pressure', value: '420 kPa' })
+					const queryText = lexical === 'hit' ? 'valve' : 'zephyr'
+					const result = await memory.search({ text: queryText })
+					const first = result.matches[0]
+					const strategy =
+						first === undefined
+							? 'empty'
+							: first.coverage === 0
+								? 'semanticOnly'
+								: Math.abs(first.score - 1) < 1e-9
+									? 'lexicalOnly'
+									: 'convexBlend'
+					const floorGate =
+						lexical === 'miss' && coverageMode === 'high'
+							? first === undefined
+								? 'blocked'
+								: 'passed'
+							: 'unapplicable'
+					cases.push({
+						label: `${lexical}/${coverageMode}/${cosine}`,
+						subject: { lexical, coverageMode, cosine },
+						observed: { strategy, floorGate },
+					})
+				} finally {
+					await memory.destroy()
+				}
+			}
+		}
+	}
+	return cases
 }

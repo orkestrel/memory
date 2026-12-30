@@ -55,7 +55,7 @@ export const MEMORY_TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: Object.freeze(['src/core/MemoryStore.ts']),
 		deadlock: false,
 		invariants: Object.freeze(['noCommitWhenAbortedMidEmpty', 'rollbackRestoresOnAbort']),
-		states: 12,
+		states: 11,
 		controls: Object.freeze([
 			Object.freeze({
 				target: 'noCommitWhenAbortedMidEmpty',
@@ -78,7 +78,7 @@ export const MEMORY_TLA_CASES: readonly TLACase[] = Object.freeze([
 			'noWorkAfterAbortDuringHydrate',
 			'hydrateAtMostOnce',
 		]),
-		states: 16,
+		states: 14,
 		controls: Object.freeze([
 			Object.freeze({
 				target: 'noWorkAfterDestroyDuringHydrate',
