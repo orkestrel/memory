@@ -1,5 +1,12 @@
 import type { DriverInterface, OperationOptions, RowOf } from '@orkestrel/database'
 import type { TextVectorizerInterface } from '@orkestrel/intake'
+import type {
+	EmbedderInterface,
+	VectorDocument,
+	VectorMatch,
+	VectorSearchOptions,
+	VectorStoreInterface,
+} from '@orkestrel/vector'
 import type { MEMORY_TABLES } from './schemas.js'
 import type {
 	MemoryArtifact,
@@ -42,6 +49,7 @@ import {
 	isNonNegativeInteger,
 	isNonNegativeNumber,
 	isObject,
+	optionalGroupOption,
 	optionalOption,
 	pickDefined,
 	requiredOption,
@@ -61,7 +69,13 @@ import {
 import {
 	compareVectorMatches,
 	computeInt8SlabDot,
+	computeReciprocalRank,
 	computeVectorNorm,
+	createVectorStore,
+	isEmbedderModel,
+	isVectorDriver,
+	isVectorError,
+	VECTOR_FUSE_DEPTH,
 	VECTOR_INT8_MAX,
 	VECTOR_MAX_INT8_DIMENSION,
 } from '@orkestrel/vector'
@@ -120,19 +134,42 @@ export class Memory implements MemoryInterface {
 	readonly #store: MemoryStoreInterface
 	readonly #driver: DriverInterface
 	readonly #vectorizer: TextVectorizerInterface | undefined
+	readonly #embedder: EmbedderInterface<string> | undefined
+	readonly #vectorDriver: DriverInterface | undefined
+	readonly #vectorThreshold: number | undefined
+	readonly #vectorStore: VectorStoreInterface | undefined
 	readonly #artifacts: MemoryArtifactManagerInterface
 	readonly #claims: MemoryClaimManagerInterface
 	readonly #edges: MemoryEdgeManagerInterface
 	readonly #episodes: MemoryEpisodeManagerInterface
+	readonly #neuralTexts = new Map<string, string>()
+	#vectorOpened = false
+	#neuralReset = true
+	#neuralDirty = true
+	#inFlightResets = 0
+	#resetEpoch = 0
 	#indexDirty = true
 	#searchIndex:
 		| {
 				readonly dimension: number
 				readonly docs: ReadonlyArray<{
+					readonly key: string
 					readonly id: string
 					readonly target: MemorySearchTarget
 					readonly subject: string
+					readonly fullText: string
 				}>
+				readonly docByKey: ReadonlyMap<
+					string,
+					{
+						readonly key: string
+						readonly id: string
+						readonly target: MemorySearchTarget
+						readonly subject: string
+						readonly fullText: string
+						readonly docIdx: number
+					}
+				>
 				readonly vectors: Int8Array
 				readonly simhashLo: Uint32Array
 				readonly simhashHi: Uint32Array
@@ -202,6 +239,29 @@ export class Memory implements MemoryInterface {
 									isNonNegativeInteger(value) && value >= 1 && value <= MAXIMUM_MEMORY_LIMIT,
 							),
 							vectorizer: optionalOption(isTextVectorizer),
+							embedder: optionalOption((value): value is EmbedderInterface<string> =>
+								holds(() => {
+									if (!isObject(value)) return false
+									const model: unknown = INTRINSICS.reflect.read(value, 'model')
+									const embed: unknown = INTRINSICS.reflect.read(value, 'embed')
+									const coverage: unknown = INTRINSICS.reflect.read(value, 'coverage')
+									return (
+										isEmbedderModel(model) &&
+										isFunction(embed) &&
+										(coverage === undefined || isFunction(coverage))
+									)
+								}),
+							),
+							vector: optionalGroupOption({
+								driver: optionalOption(isVectorDriver),
+								threshold: optionalOption(
+									(value): value is number =>
+										typeof value === 'number' &&
+										Number.isFinite(value) &&
+										value >= -1 &&
+										value <= 1,
+								),
+							}),
 							artifacts: optionalOption((value): value is MemoryArtifactManagerOptions =>
 								isObject(value),
 							),
@@ -239,57 +299,113 @@ export class Memory implements MemoryInterface {
 						},
 					)
 		const driver = resolved?.driver ?? createInMemoryDriver()
+		const vectorizer = resolved?.vectorizer
+		const embedder = resolved?.embedder
+		const vectorOption = resolved?.vector
+		if (vectorizer !== undefined && embedder !== undefined) {
+			throw new MemoryError('Cannot supply both vectorizer and embedder', {
+				code: 'VALUE',
+				context: { option: 'embedder' },
+			})
+		}
+		if (vectorOption !== undefined && embedder === undefined) {
+			throw new MemoryError('Cannot supply vector options without embedder', {
+				code: 'VALUE',
+				context: { option: 'vector' },
+			})
+		}
+		if (vectorOption?.driver !== undefined && vectorOption.driver === driver) {
+			throw new MemoryError('Vector driver must be distinct from the memory driver', {
+				code: 'VALUE',
+				context: { option: 'vector.driver' },
+			})
+		}
 		const snapshot =
 			resolved?.snapshot !== undefined
 				? (snapshots.get(resolved.snapshot) ?? resolved.snapshot)
 				: undefined
+		const rawThreshold = vectorOption?.threshold
+		const threshold =
+			rawThreshold === undefined ? undefined : Object.is(rawThreshold, -0) ? 0 : rawThreshold
 		this.#driver = driver
-		this.#vectorizer = resolved?.vectorizer
+		this.#vectorizer = vectorizer
+		this.#embedder = embedder
+		this.#vectorDriver = vectorOption?.driver
+		this.#vectorThreshold = threshold
+		if (embedder !== undefined) {
+			try {
+				this.#vectorStore = createVectorStore(
+					embedder,
+					vectorOption?.driver === undefined
+						? { metric: 'cosine' }
+						: { driver: vectorOption.driver, metric: 'cosine' },
+				)
+			} catch (error) {
+				throw this.#translateVectorError(error)
+			}
+		} else {
+			this.#vectorStore = undefined
+		}
 		this.#store = new MemoryStore(
 			pickDefined({
 				driver,
 				snapshot,
 				limit: resolved?.limit,
 				vectorizer: resolved?.vectorizer,
+				embedder: resolved?.embedder,
+				vector: resolved?.vector,
 				artifacts: resolved?.artifacts,
 				claims: resolved?.claims,
 				edges: resolved?.edges,
 				episodes: resolved?.episodes,
 			}),
 		)
-		this.#artifacts = new MemoryArtifactManager(this.#store)
+		this.#artifacts = new MemoryArtifactManager(
+			this.#store,
+			this.#vectorStore === undefined ? undefined : this.#removeArtifactVector.bind(this),
+		)
 		this.#claims = new MemoryClaimManager(this.#store)
 		this.#edges = new MemoryEdgeManager(this.#store)
 		this.#episodes = new MemoryEpisodeManager(this.#store)
 		this.#store.emitters.claims.on('add', () => {
 			this.#indexDirty = true
+			this.#neuralDirty = true
 		})
 		this.#store.emitters.claims.on('corroborate', () => {
 			this.#indexDirty = true
+			this.#neuralDirty = true
 		})
 		this.#store.emitters.claims.on('contest', () => {
 			this.#indexDirty = true
+			this.#neuralDirty = true
 		})
 		this.#store.emitters.claims.on('supersede', () => {
 			this.#indexDirty = true
+			this.#neuralDirty = true
 		})
 		this.#store.emitters.claims.on('retract', () => {
 			this.#indexDirty = true
+			this.#neuralDirty = true
 		})
 		this.#store.emitters.edges.on('add', () => {
 			this.#indexDirty = true
+			this.#neuralDirty = true
 		})
 		this.#store.emitters.edges.on('retract', () => {
 			this.#indexDirty = true
+			this.#neuralDirty = true
 		})
 		this.#store.emitters.episodes.on('add', () => {
 			this.#indexDirty = true
+			this.#neuralDirty = true
 		})
 		this.#store.emitters.artifacts.on('add', () => {
 			this.#indexDirty = true
+			this.#neuralDirty = true
 		})
 		this.#store.emitters.artifacts.on('remove', () => {
 			this.#indexDirty = true
+			this.#neuralDirty = true
 		})
 	}
 
@@ -503,6 +619,94 @@ export class Memory implements MemoryInterface {
 				}
 			}
 			const hasLexical = state.hasLexicalHit && state.touchedCount > 0
+			if (this.#embedder !== undefined && this.#vectorStore !== undefined) {
+				const coverageAware = this.#embedder.coverage !== undefined
+				const rawCov = this.#readEmbedderCoverage(resolved.text)
+				const queryCov =
+					coverageAware && Number.isFinite(rawCov) ? Math.max(0, Math.min(1, rawCov)) : 0
+				const lowCoverage = coverageAware && queryCov < MEMORY_SEARCH_COVERAGE_FLOOR
+				const activeLen = activeTerms.length
+				const lexRanks = new Map<string, number>()
+				const lexCap = Math.max(cap, VECTOR_FUSE_DEPTH)
+				if (hasLexical) {
+					const bm25Order = Array.from({ length: state.touchedCount }, (_, i) => touched[i] ?? 0)
+					for (let i = 0; i < bm25Order.length; i += 1) {
+						const docIdx = bm25Order[i] ?? 0
+						const val = scores[docIdx] ?? 0
+						if (val > state.maxBm25) state.maxBm25 = val
+					}
+					if (state.maxBm25 > 0) {
+						bm25Order.sort(
+							(left, right) => (scores[right] ?? 0) - (scores[left] ?? 0) || left - right,
+						)
+						for (let i = 0; i < bm25Order.length && i < lexCap; i += 1) {
+							const docIdx = bm25Order[i]
+							if (docIdx === undefined || (scores[docIdx] ?? 0) <= 0) break
+							const doc = index.docs[docIdx]
+							if (doc !== undefined) lexRanks.set(doc.key, i + 1)
+						}
+					}
+				}
+				const lexicalHit = lexRanks.size > 0
+				if (!lexicalHit && lowCoverage) {
+					return this.#store.freeze({ query: resolved.text, matches: [], coverage: 0 })
+				}
+				if (!lexicalHit && this.#vectorThreshold === undefined) {
+					return this.#store.freeze({ query: resolved.text, matches: [], coverage: 0 })
+				}
+				const vecRanks = new Map<string, number>()
+				if (!lowCoverage) {
+					await this.#syncNeuralVectors(index, opOptions)
+					const searchOptions: VectorSearchOptions = {
+						mode: 'vector',
+						limit: lexCap,
+						...(lexicalHit || this.#vectorThreshold === undefined
+							? {}
+							: { threshold: this.#vectorThreshold }),
+						...(opOptions?.signal === undefined ? {} : { signal: opOptions.signal }),
+					}
+					const vecMatches = await this.#searchVectorStore(resolved.text, searchOptions)
+					for (const match of vecMatches) {
+						if (!index.docByKey.has(match.id)) continue
+						vecRanks.set(match.id, vecRanks.size + 1)
+					}
+				}
+				const unionKeys = new Set<string>([...lexRanks.keys(), ...vecRanks.keys()])
+				const scored: Array<{
+					readonly id: string
+					readonly target: MemorySearchTarget
+					readonly subject: string
+					readonly score: number
+					readonly coverage: number
+				}> = []
+				for (const key of unionKeys) {
+					const doc = index.docByKey.get(key)
+					if (doc === undefined) continue
+					const score = computeReciprocalRank([lexRanks.get(key) ?? 0, vecRanks.get(key) ?? 0])
+					if (score <= 0 || score < floor) continue
+					const coverage = marks[doc.docIdx] === stamp ? (hits[doc.docIdx] ?? 0) / activeLen : 0
+					scored.push({
+						id: doc.id,
+						target: doc.target,
+						subject: doc.subject,
+						score,
+						coverage,
+					})
+				}
+				scored.sort(compareVectorMatches)
+				const top = scored.slice(0, cap)
+				const matches: MemorySearchMatch[] = top.map((entry, idx) => ({
+					id: entry.id,
+					target: entry.target,
+					subject: entry.subject,
+					score: entry.score,
+					margin: entry.score - (top[idx + 1]?.score ?? 0),
+					coverage: entry.coverage,
+				}))
+				const coverage =
+					matches.length > 0 ? Math.max(...matches.map((entry) => entry.coverage)) : 0
+				return this.#store.freeze({ query: resolved.text, matches, coverage })
+			}
 			const coverageAware =
 				this.#vectorizer !== undefined && this.#vectorizer.coverage !== undefined
 			const rawCov =
@@ -860,22 +1064,187 @@ export class Memory implements MemoryInterface {
 	}
 
 	async restore(snapshot: MemorySnapshot, options?: OperationOptions): Promise<void> {
-		await this.#store.seed(snapshot, options)
+		this.#store.alive()
+		const resolved = this.#store.options(options)
+		this.#store.check(resolved?.signal)
+		const copy = captureMemorySnapshot(snapshot)
+		if (copy === undefined) {
+			throw new MemoryError('Invalid memory snapshot', { code: 'SNAPSHOT' })
+		}
+		this.#inFlightResets += 1
+		this.#resetEpoch += 1
 		this.#searchIndex = undefined
 		this.#indexDirty = true
+		this.#neuralReset = true
+		this.#neuralDirty = true
+		this.#neuralTexts.clear()
+		try {
+			await this.#store.seed(copy, resolved)
+		} finally {
+			this.#inFlightResets -= 1
+			this.#searchIndex = undefined
+			this.#indexDirty = true
+			this.#neuralReset = true
+			this.#neuralDirty = true
+			this.#neuralTexts.clear()
+		}
 	}
 
 	async clear(options?: OperationOptions): Promise<void> {
-		await this.#store.empty(options)
+		this.#store.alive()
+		const resolved = this.#store.options(options)
+		this.#store.check(resolved?.signal)
+		this.#inFlightResets += 1
+		this.#resetEpoch += 1
 		this.#searchIndex = undefined
 		this.#indexDirty = true
+		this.#neuralReset = true
+		this.#neuralDirty = true
+		this.#neuralTexts.clear()
+		try {
+			await this.#store.empty(resolved)
+		} finally {
+			this.#inFlightResets -= 1
+			this.#searchIndex = undefined
+			this.#indexDirty = true
+			this.#neuralReset = true
+			this.#neuralDirty = true
+			this.#neuralTexts.clear()
+		}
 	}
 
 	destroy(): Promise<void> {
-		return this.#store.destroy(() => {
+		if (this.#vectorStore === undefined) {
+			return this.#store.destroy(() => {
+				this.#searchIndex = undefined
+				this.#indexDirty = true
+				this.#neuralReset = true
+				this.#neuralDirty = true
+				this.#neuralTexts.clear()
+			})
+		}
+		const vectorDestroy = this.#vectorStore.destroy()
+		const storeDestroy = this.#store.destroy(() => {
 			this.#searchIndex = undefined
 			this.#indexDirty = true
+			this.#neuralReset = true
+			this.#neuralDirty = true
+			this.#neuralTexts.clear()
 		})
+		return Promise.allSettled([storeDestroy, vectorDestroy]).then((results) => {
+			const storeResult = results[0]
+			const vectorResult = results[1]
+			if (storeResult.status === 'rejected') throw storeResult.reason
+			if (vectorResult.status === 'rejected') throw this.#translateVectorError(vectorResult.reason)
+		})
+	}
+
+	#readEmbedderCoverage(text: string): number {
+		const coverage = this.#embedder?.coverage
+		if (coverage === undefined) return 0
+		try {
+			return coverage(text)
+		} catch (cause) {
+			throw new MemoryError('Embedder coverage failed', { code: 'VALUE', cause })
+		}
+	}
+
+	#translateVectorError(error: unknown): unknown {
+		if (!isVectorError(error)) return error
+		const code =
+			error.code === 'ABORT' ? 'ABORT' : error.code === 'DESTROYED' ? 'DESTROYED' : 'VALUE'
+		return new MemoryError(error.message, {
+			code,
+			cause: error,
+			context: {
+				...(error.context === undefined ? {} : error.context),
+				vectorCode: error.code,
+			},
+		})
+	}
+
+	async #removeArtifactVector(key: string, opOptions?: OperationOptions): Promise<void> {
+		if (this.#vectorStore === undefined) return
+		if (this.#vectorDriver === undefined && !this.#vectorOpened) return
+		try {
+			if (!this.#vectorOpened) {
+				await this.#vectorStore.open(opOptions)
+				this.#vectorOpened = true
+			}
+			await this.#vectorStore.remove(key, opOptions)
+			this.#neuralTexts.delete(key)
+		} catch {
+			// Best-effort deletion; any remaining key is pruned on the next search sync.
+		}
+	}
+
+	async #syncNeuralVectors(
+		index: {
+			readonly docs: ReadonlyArray<{
+				readonly key: string
+				readonly fullText: string
+			}>
+			readonly docByKey: ReadonlyMap<string, { readonly key: string }>
+		},
+		opOptions: OperationOptions | undefined,
+	): Promise<void> {
+		const vectorStore = this.#vectorStore
+		if (vectorStore === undefined) return
+		if (!this.#neuralReset && !this.#neuralDirty && this.#vectorOpened) return
+		const epoch = this.#resetEpoch
+		const syncBatch = 16
+		try {
+			if (!this.#vectorOpened) {
+				await vectorStore.open(opOptions)
+				this.#vectorOpened = true
+			}
+			if (this.#neuralReset) {
+				const existing = await vectorStore.all(opOptions)
+				this.#neuralTexts.clear()
+				for (const record of existing) {
+					this.#neuralTexts.set(record.id, record.content ?? '')
+				}
+			}
+			const toRemove: string[] = []
+			for (const key of this.#neuralTexts.keys()) {
+				if (!index.docByKey.has(key)) toRemove.push(key)
+			}
+			const toUpsert: VectorDocument[] = []
+			for (const doc of index.docs) {
+				if (this.#neuralTexts.get(doc.key) !== doc.fullText) {
+					toUpsert.push({ id: doc.key, content: doc.fullText })
+				}
+			}
+			for (let offset = 0; offset < toRemove.length; offset += syncBatch) {
+				const batch = toRemove.slice(offset, offset + syncBatch)
+				await vectorStore.remove(batch, opOptions)
+				for (const key of batch) this.#neuralTexts.delete(key)
+			}
+			for (let offset = 0; offset < toUpsert.length; offset += syncBatch) {
+				const batch = toUpsert.slice(offset, offset + syncBatch)
+				await vectorStore.set(batch, opOptions)
+				for (const doc of batch) this.#neuralTexts.set(doc.id, doc.content ?? '')
+			}
+			if (this.#inFlightResets === 0 && epoch === this.#resetEpoch) {
+				this.#neuralReset = false
+				this.#neuralDirty = false
+			}
+		} catch (error) {
+			throw this.#translateVectorError(error)
+		}
+	}
+
+	async #searchVectorStore(
+		text: string,
+		options: VectorSearchOptions,
+	): Promise<readonly VectorMatch[]> {
+		const vectorStore = this.#vectorStore
+		if (vectorStore === undefined) return []
+		try {
+			return await vectorStore.search({ text }, options)
+		} catch (error) {
+			throw this.#translateVectorError(error)
+		}
 	}
 
 	#encodeVector(text: string, dimension: number, idf: ReadonlyMap<string, number>): Int8Array {
@@ -951,10 +1320,23 @@ export class Memory implements MemoryInterface {
 	): Promise<{
 		readonly dimension: number
 		readonly docs: ReadonlyArray<{
+			readonly key: string
 			readonly id: string
 			readonly target: MemorySearchTarget
 			readonly subject: string
+			readonly fullText: string
 		}>
+		readonly docByKey: ReadonlyMap<
+			string,
+			{
+				readonly key: string
+				readonly id: string
+				readonly target: MemorySearchTarget
+				readonly subject: string
+				readonly fullText: string
+				readonly docIdx: number
+			}
+		>
 		readonly vectors: Int8Array
 		readonly simhashLo: Uint32Array
 		readonly simhashHi: Uint32Array
@@ -986,7 +1368,9 @@ export class Memory implements MemoryInterface {
 			candStamp: number
 		}
 	}> {
+		const epoch = this.#resetEpoch
 		if (this.#searchIndex !== undefined && !this.#indexDirty) return this.#searchIndex
+		const useNeural = this.#embedder !== undefined
 		const dimension = this.#vectorizer?.dimension ?? TEXT_SEARCH_DIMENSION
 		const heldClaims = await db.table('claims').records(
 			{
@@ -1100,10 +1484,23 @@ export class Memory implements MemoryInterface {
 		const docLenFld = new Float32Array(n)
 		const docLenVal = new Float32Array(n)
 		const docs: Array<{
+			readonly key: string
 			readonly id: string
 			readonly target: MemorySearchTarget
 			readonly subject: string
+			readonly fullText: string
 		}> = []
+		const docByKey = new Map<
+			string,
+			{
+				readonly key: string
+				readonly id: string
+				readonly target: MemorySearchTarget
+				readonly subject: string
+				readonly fullText: string
+				readonly docIdx: number
+			}
+		>()
 		const totalLen = { subject: 0, field: 0, value: 0 }
 		for (let docIdx = 0; docIdx < n; docIdx += 1) {
 			const raw = rawDocs[docIdx]
@@ -1140,15 +1537,19 @@ export class Memory implements MemoryInterface {
 					bucket.vTf.push(valMap.get(term) ?? 0)
 				}
 			}
-			if (this.#vectorizer === undefined) {
+			if (this.#vectorizer === undefined && !useNeural) {
 				const docGrams = new Set<string>(extractSearchGrams([...docTerms]))
 				for (const gram of docGrams) gramDf.set(gram, (gramDf.get(gram) ?? 0) + 1)
 			}
-			docs.push({
+			const docEntry = {
+				key: raw.key,
 				id: raw.id,
 				target: raw.target,
 				subject: raw.subject,
-			})
+				fullText: raw.fullText,
+			}
+			docs.push(docEntry)
+			if (useNeural) docByKey.set(raw.key, { ...docEntry, docIdx })
 		}
 		const bParam = 0.75
 		const avgSub = n > 0 && totalLen.subject > 0 ? totalLen.subject / n : 1
@@ -1183,6 +1584,39 @@ export class Memory implements MemoryInterface {
 			})
 		}
 		const gramIdf = new Map<string, number>()
+		if (useNeural) {
+			const built = {
+				dimension: 0,
+				docs,
+				docByKey,
+				vectors: new Int8Array(0),
+				simhashLo: new Uint32Array(0),
+				simhashHi: new Uint32Array(0),
+				gramIdf,
+				docNorms: {
+					subject: docNormSub,
+					field: docNormFld,
+					value: docNormVal,
+				},
+				postings,
+				bands: [new Map(), new Map(), new Map(), new Map()],
+				scratch: {
+					scores: new Float64Array(n),
+					hits: new Uint16Array(n),
+					marks: new Uint32Array(n),
+					touched: new Int32Array(n),
+					candMarks: new Uint32Array(0),
+					candList: new Int32Array(0),
+					stamp: 0,
+					candStamp: 0,
+				},
+			}
+			this.#searchIndex = built
+			if (this.#inFlightResets === 0 && epoch === this.#resetEpoch) {
+				this.#indexDirty = false
+			}
+			return built
+		}
 		if (this.#vectorizer === undefined) {
 			for (const [gram, df] of gramDf.entries()) {
 				gramIdf.set(gram, Math.log(1 + (n + 1) / (df + 1)))
@@ -1289,6 +1723,7 @@ export class Memory implements MemoryInterface {
 		const built = {
 			dimension,
 			docs,
+			docByKey,
 			vectors,
 			simhashLo,
 			simhashHi,
@@ -1312,7 +1747,9 @@ export class Memory implements MemoryInterface {
 			},
 		}
 		this.#searchIndex = built
-		this.#indexDirty = false
+		if (this.#inFlightResets === 0 && epoch === this.#resetEpoch) {
+			this.#indexDirty = false
+		}
 		return built
 	}
 }

@@ -6,15 +6,20 @@ import { createSignal } from '@orkestrel/test'
 import {
 	compareVectorMatches,
 	computeInt8SlabDot,
+	computeReciprocalRank,
 	computeVectorNorm,
+	isVectorError,
 	VECTOR_MAX_INT8_DIMENSION,
 } from '@orkestrel/vector'
 import { createMemory, isMemorySnapshot, MEMORY_SEARCH_ALPHA, recallToSubject } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	assertMemoryDeeplyFrozen,
+	buildMemoryVectorErrorFixture,
 	buildStaticVectorizerBytes,
 	createMemoryDeepSnapshotFixture,
+	createMemoryTableSpyDriver,
+	createMemoryTestEmbedder,
 	expectMemoryErrorCode,
 	runMemorySearchBenchmark,
 } from '../../setup.js'
@@ -1019,5 +1024,432 @@ describe('memory facade', () => {
 		} finally {
 			await reloaded.destroy()
 		}
+	})
+
+	it('refuses conflicting embedder and vector options and canonicalizes -0 threshold', async () => {
+		const sharedDriver = createInMemoryDriver()
+		const fixture = createMemoryTestEmbedder()
+		await expectMemoryErrorCode(
+			() =>
+				createMemory({
+					vectorizer: { dimension: 4, encode: () => new Int8Array([1, 0, 0, 0]) },
+					embedder: fixture.embedder,
+				}),
+			'VALUE',
+		)
+		await expectMemoryErrorCode(() => createMemory({ vector: {} }), 'VALUE')
+		await expectMemoryErrorCode(() => createMemory({ vector: { threshold: 0.5 } }), 'VALUE')
+		await expectMemoryErrorCode(
+			() =>
+				createMemory({
+					driver: sharedDriver,
+					embedder: fixture.embedder,
+					vector: { driver: sharedDriver },
+				}),
+			'VALUE',
+		)
+		await expectMemoryErrorCode(
+			() => createMemory({ embedder: fixture.embedder, vector: { threshold: Number.NaN } }),
+			'VALUE',
+		)
+		await expectMemoryErrorCode(
+			() =>
+				createMemory({
+					embedder: fixture.embedder,
+					vector: { threshold: Number.POSITIVE_INFINITY },
+				}),
+			'VALUE',
+		)
+		await expectMemoryErrorCode(
+			() => createMemory({ embedder: fixture.embedder, vector: { threshold: 1.01 } }),
+			'VALUE',
+		)
+		await expectMemoryErrorCode(
+			() => createMemory({ embedder: fixture.embedder, vector: { threshold: -1.01 } }),
+			'VALUE',
+		)
+
+		const zeroThreshold = createMemory({
+			embedder: createMemoryTestEmbedder({
+				encode: (text) =>
+					text.includes('unmatched')
+						? new Float32Array([1, 0, 0, 0])
+						: text.includes('pump-1')
+							? new Float32Array([0, 1, 0, 0])
+							: new Float32Array([-0.2, Math.sqrt(0.96), 0, 0]),
+			}).embedder,
+			vector: { threshold: -0 },
+		})
+		try {
+			await zeroThreshold.claims.add({ subject: 'pump-1', field: 'status', value: 'ok' })
+			await zeroThreshold.claims.add({ subject: 'pump-2', field: 'status', value: 'ok' })
+			const hit = await zeroThreshold.search({ text: 'unmatched' })
+			expect(hit.matches.map((entry) => entry.subject)).toEqual(['pump-1'])
+			expect(hit.matches[0]?.score).toBe(computeReciprocalRank([0, 1]))
+		} finally {
+			await zeroThreshold.destroy()
+		}
+	})
+
+	it('fuses with fixed-arity RRF, skips sketches, gates zero-lex and coverage, and filters post-RRF floor', async () => {
+		const memSpy = createMemoryTableSpyDriver(createInMemoryDriver())
+		const fixture = createMemoryTestEmbedder({
+			encode: (text) => {
+				if (text.includes('zephyr')) return new Float32Array([1, 0, 0, 0])
+				if (text.includes('turbine')) return new Float32Array([0.5, Math.sqrt(0.75), 0, 0])
+				if (text.includes('boiler')) return new Float32Array([0.4, Math.sqrt(0.84), 0, 0])
+				return new Float32Array([0, 1, 0, 0])
+			},
+		})
+		const memory = createMemory({
+			driver: memSpy.driver,
+			embedder: fixture.embedder,
+			vector: { threshold: 0.5 },
+		})
+		try {
+			await memory.claims.add({ subject: 'turbine', field: 'state', value: 'running' })
+			await memory.claims.add({ subject: 'boiler', field: 'state', value: 'idle' })
+
+			const zeroLex = await memory.search({ text: 'zephyr' })
+			expect(zeroLex.matches.map((entry) => entry.subject)).toEqual(['turbine'])
+			expect(zeroLex.matches[0]?.score).toBe(computeReciprocalRank([0, 1]))
+			expect(zeroLex.matches[0]?.coverage).toBe(0)
+
+			const fused = await memory.search({ text: 'boiler', zones: ['subject'] })
+			expect(fused.matches[0]?.subject).toBe('boiler')
+			expect(fused.matches[0]?.score).toBe(computeReciprocalRank([1, 1]))
+			expect(fused.matches[1]?.subject).toBe('turbine')
+			expect(fused.matches[1]?.score).toBe(computeReciprocalRank([0, 2]))
+			expect(fused.matches[0]?.margin).toBe(
+				computeReciprocalRank([1, 1]) - computeReciprocalRank([0, 2]),
+			)
+
+			const floored = await memory.search({ text: 'boiler', floor: computeReciprocalRank([1, 1]) })
+			expect(floored.matches.map((entry) => entry.subject)).toEqual(['boiler'])
+
+			expect(memSpy.ops.filter((entry) => entry.table === 'sketches')).toEqual([])
+		} finally {
+			await memory.destroy()
+		}
+
+		const noThresholdFixture = createMemoryTestEmbedder()
+		const noThreshold = createMemory({ embedder: noThresholdFixture.embedder })
+		try {
+			await noThreshold.claims.add({ subject: 'valve-1', field: 'state', value: 'open' })
+			const empty = await noThreshold.search({ text: 'zephyr' })
+			expect(empty.matches).toEqual([])
+			expect(noThresholdFixture.embedCount()).toBe(0)
+		} finally {
+			await noThreshold.destroy()
+		}
+
+		const lowCovFixture = createMemoryTestEmbedder({ coverage: () => 0.25 })
+		const lowCov = createMemory({
+			embedder: lowCovFixture.embedder,
+			vector: { threshold: 0.1 },
+		})
+		try {
+			await lowCov.claims.add({ subject: 'valve-2', field: 'state', value: 'open' })
+			const miss = await lowCov.search({ text: 'zephyr' })
+			expect(miss.matches).toEqual([])
+			const hit = await lowCov.search({ text: 'valve' })
+			expect(hit.matches).toHaveLength(1)
+			expect(hit.matches[0]?.score).toBe(computeReciprocalRank([1, 0]))
+			expect(lowCovFixture.embedCount()).toBe(0)
+		} finally {
+			await lowCov.destroy()
+		}
+
+		const nanCov = createMemory({
+			embedder: createMemoryTestEmbedder({ coverage: () => Number.NaN }).embedder,
+			vector: { threshold: 0.1 },
+		})
+		try {
+			await nanCov.claims.add({ subject: 'valve-3', field: 'state', value: 'open' })
+			expect((await nanCov.search({ text: 'zephyr' })).matches).toEqual([])
+		} finally {
+			await nanCov.destroy()
+		}
+
+		const throwingCov = createMemory({
+			embedder: createMemoryTestEmbedder({
+				coverage: () => {
+					throw new Error('coverage exploded')
+				},
+			}).embedder,
+		})
+		try {
+			await throwingCov.claims.add({ subject: 'valve-4', field: 'state', value: 'open' })
+			const fault = await expectMemoryErrorCode(
+				() => throwingCov.search({ text: 'valve' }),
+				'VALUE',
+			)
+			expect(fault.cause).toBeInstanceOf(Error)
+		} finally {
+			await throwingCov.destroy()
+		}
+	})
+
+	it('reuses persisted vectors on reopen, skips corroborate re-embed, and preserves batch progress on abort', async () => {
+		const memDriver = createInMemoryDriver()
+		const vecDriver = createInMemoryDriver()
+		const first = createMemoryTestEmbedder()
+		const writer = createMemory({
+			driver: memDriver,
+			embedder: first.embedder,
+			vector: { driver: vecDriver, threshold: 0 },
+		})
+		try {
+			const ep1 = await writer.episodes.add({
+				session: 's1',
+				category: 'note',
+				payload: { text: 'alpha' },
+			})
+			await writer.claims.add({ subject: 'valve', field: 'pressure', value: 100, episode: ep1.id })
+			const initial = await writer.search({ text: 'valve' })
+			expect(initial.matches.length).toBeGreaterThan(0)
+			const afterInitial = first.embedCount()
+			await writer.claims.add({ subject: 'valve', field: 'pressure', value: 100, confidence: 0.9 })
+			await writer.search({ text: 'valve' })
+			expect(first.embedCount()).toBe(afterInitial + 1)
+		} finally {
+			await writer.destroy()
+		}
+
+		const second = createMemoryTestEmbedder()
+		const reopened = createMemory({
+			driver: memDriver,
+			embedder: second.embedder,
+			vector: { driver: vecDriver, threshold: 0 },
+		})
+		try {
+			const hit = await reopened.search({ text: 'valve' })
+			expect(hit.matches.length).toBeGreaterThan(0)
+			expect(second.embedCount()).toBe(1)
+		} finally {
+			await reopened.destroy()
+		}
+
+		const controller = new AbortController()
+		const batchState = { batches: 0 }
+		const batchEmbedder = createMemoryTestEmbedder({
+			onEmbed: (inputs) => {
+				batchState.batches += 1
+				if (batchState.batches === 2 && inputs.length === 4) controller.abort('stop-batch-2')
+			},
+		})
+		const batched = createMemory({
+			embedder: batchEmbedder.embedder,
+			vector: { threshold: 0 },
+		})
+		try {
+			for (let index = 0; index < 20; index += 1) {
+				await batched.claims.add({
+					subject: `unit-${String(index).padStart(2, '0')}`,
+					field: 'state',
+					value: 'ok',
+				})
+			}
+			await expectMemoryErrorCode(
+				() => batched.search({ text: 'unit', signal: controller.signal }),
+				'ABORT',
+			)
+			expect(batchEmbedder.calls[0]?.length).toBe(16)
+			expect(batchEmbedder.calls[1]?.length).toBe(4)
+			const resumed = await batched.search({ text: 'unit' })
+			expect(resumed.matches.length).toBe(20)
+			expect(batchEmbedder.calls[2]?.length).toBe(4)
+		} finally {
+			await batched.destroy()
+		}
+	})
+
+	it('removes artifact vectors best-effort without aborting removal and prevents same-tick reset races', async () => {
+		const memDriver = createInMemoryDriver()
+		const vecDriver = createInMemoryDriver()
+		const spy = createMemoryTableSpyDriver(vecDriver)
+		const first = createMemoryTestEmbedder()
+		const writer = createMemory({
+			driver: memDriver,
+			embedder: first.embedder,
+			vector: { driver: spy.driver, threshold: 0 },
+		})
+		try {
+			const art = await writer.artifacts.add({
+				category: 'doc',
+				name: 'spec',
+				hash: 'h1',
+				payload: { secret: 'token-123' },
+			})
+			await writer.search({ text: 'token' })
+			const removed = await writer.artifacts.remove({ category: 'doc', name: 'spec' })
+			expect(removed).toBe(true)
+			expect(
+				spy.ops.some(
+					(entry) =>
+						(entry.op === 'delete' || entry.op === 'batch:delete') &&
+						entry.table === 'vector_records',
+				),
+			).toBe(true)
+			const afterRemove = await writer.search({ text: 'token' })
+			expect(afterRemove.matches.some((entry) => entry.id === art.id)).toBe(false)
+		} finally {
+			await writer.destroy()
+		}
+
+		const failingVec = createMemoryTableSpyDriver(createInMemoryDriver(), {
+			failTable: 'vector_records',
+			failOps: ['delete'],
+		})
+		const resilient = createMemory({
+			embedder: createMemoryTestEmbedder().embedder,
+			vector: { driver: failingVec.driver, threshold: 0 },
+		})
+		try {
+			const art = await resilient.artifacts.add({
+				category: 'doc',
+				name: 'ephemeral',
+				hash: 'h2',
+				payload: { secret: 'bye' },
+			})
+			await resilient.search({ text: 'ephemeral' })
+			const removed = await resilient.artifacts.remove({ category: 'doc', name: 'ephemeral' })
+			expect(removed).toBe(true)
+			const after = await resilient.search({ text: 'ephemeral' })
+			expect(after.matches.some((entry) => entry.id === art.id)).toBe(false)
+		} finally {
+			await resilient.destroy()
+		}
+
+		const lexicalRace = createMemory()
+		try {
+			await lexicalRace.claims.add({ subject: 'pre-restore', field: 'state', value: 'old' })
+			const emptySnap = {
+				artifacts: [],
+				claims: [],
+				edges: [],
+				episodes: [],
+				supports: [],
+				grounds: [],
+				watermarks: [],
+			}
+			await Promise.all([
+				lexicalRace.search({ text: 'pre-restore' }),
+				lexicalRace.restore(emptySnap),
+			])
+			const post = await lexicalRace.search({ text: 'pre-restore' })
+			expect(post.matches).toEqual([])
+		} finally {
+			await lexicalRace.destroy()
+		}
+
+		const neuralRace = createMemory({
+			embedder: createMemoryTestEmbedder().embedder,
+			vector: { threshold: 0 },
+		})
+		try {
+			await neuralRace.claims.add({ subject: 'pre-clear', field: 'state', value: 'old' })
+			await Promise.all([neuralRace.search({ text: 'pre-clear' }), neuralRace.clear()])
+			const post = await neuralRace.search({ text: 'pre-clear' })
+			expect(post.matches).toEqual([])
+		} finally {
+			await neuralRace.destroy()
+		}
+	})
+
+	it('maps all 8 VectorError codes accurately and keeps destroy non-async and parallel', async () => {
+		const codes = [
+			['ABORT', 'ABORT'],
+			['DESTROYED', 'DESTROYED'],
+			['ARGUMENT', 'VALUE'],
+			['CONTENT', 'VALUE'],
+			['DRIVER', 'VALUE'],
+			['EMBED', 'VALUE'],
+			['MISMATCH', 'VALUE'],
+			['RERANK', 'VALUE'],
+		] as const
+		for (const [vectorCode, expectedCode] of codes) {
+			const fault = buildMemoryVectorErrorFixture(vectorCode)
+			const memory = createMemory({
+				embedder: createMemoryTestEmbedder({ failWith: () => fault }).embedder,
+				vector: { threshold: 0 },
+			})
+			try {
+				await memory.claims.add({ subject: 'valve', field: 'state', value: 'ok' })
+				const caught = await expectMemoryErrorCode(
+					() => memory.search({ text: 'valve' }),
+					expectedCode,
+				)
+				expect(caught.context?.['vectorCode']).toBe(vectorCode)
+				expect(isVectorError(caught.cause)).toBe(true)
+			} finally {
+				await memory.destroy()
+			}
+		}
+
+		const vecDriver = createInMemoryDriver()
+		const modelA = createMemory({
+			embedder: createMemoryTestEmbedder({ id: 'model-a' }).embedder,
+			vector: { driver: vecDriver, threshold: 0 },
+		})
+		try {
+			await modelA.claims.add({ subject: 'valve', field: 'state', value: 'ok' })
+			await modelA.search({ text: 'valve' })
+		} finally {
+			await modelA.destroy()
+		}
+
+		const modelB = createMemory({
+			embedder: createMemoryTestEmbedder({ id: 'model-b' }).embedder,
+			vector: { driver: vecDriver, threshold: 0 },
+		})
+		try {
+			await modelB.claims.add({ subject: 'valve', field: 'state', value: 'ok' })
+			const mismatch = await expectMemoryErrorCode(() => modelB.search({ text: 'valve' }), 'VALUE')
+			expect(mismatch.context?.['vectorCode']).toBe('MISMATCH')
+		} finally {
+			await modelB.destroy()
+		}
+
+		const order: string[] = []
+		const storeCloseGate = Promise.withResolvers<void>()
+		const plainStoreDriver = new Proxy(createInMemoryDriver(), {
+			get(target, property) {
+				if (property === 'close') {
+					return async () => {
+						order.push('store-close-start')
+						await storeCloseGate.promise
+						order.push('store-close-end')
+						return target.close()
+					}
+				}
+				const value = Reflect.get(target, property, target)
+				return typeof value === 'function' ? value.bind(target) : value
+			},
+		})
+		const abortState = { abortedDuringDestroy: false }
+		const parallel = createMemory({
+			driver: plainStoreDriver,
+			embedder: createMemoryTestEmbedder({
+				onEmbed: (_inputs, signal) => {
+					if (signal?.aborted) abortState.abortedDuringDestroy = true
+				},
+			}).embedder,
+			vector: { threshold: 0 },
+		})
+		await parallel.claims.add({ subject: 'valve', field: 'state', value: 'ok' })
+		await parallel.search({ text: 'valve' })
+		const destroying = parallel.destroy()
+		await Promise.resolve()
+		storeCloseGate.resolve()
+		await destroying
+		expect(order).toEqual(['store-close-start', 'store-close-end'])
+		expect(abortState.abortedDuringDestroy).toBe(false)
+
+		const plainMemory = createMemory()
+		const firstDestroy = plainMemory.destroy()
+		const secondDestroy = plainMemory.destroy()
+		expect(secondDestroy).toBe(firstDestroy)
+		await firstDestroy
 	})
 })

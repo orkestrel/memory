@@ -8,6 +8,7 @@ import type {
 	RowOf,
 } from '@orkestrel/database'
 import type { EmitterErrorHandler, EmitterHooks } from '@orkestrel/emitter'
+import type { EmbedderInterface } from '@orkestrel/vector'
 import type {
 	MemoryArtifact,
 	MemoryArtifactInput,
@@ -50,6 +51,7 @@ import {
 import { createDatabase, createInMemoryDriver, isDatabaseError } from '@orkestrel/database'
 import { Emitter } from '@orkestrel/emitter'
 import { computeLinkKey, createRelationManager } from '@orkestrel/relation'
+import { isEmbedderModel, isVectorDriver } from '@orkestrel/vector'
 import {
 	captureMemorySnapshot,
 	hydrateMemoryArtifact,
@@ -121,6 +123,26 @@ export class MemoryStore implements MemoryStoreInterface {
 					DEFAULT_MEMORY_LIMIT,
 				),
 				vectorizer: optionalOption(isTextVectorizer),
+				embedder: optionalOption((value): value is EmbedderInterface<string> =>
+					holds(() => {
+						if (!isObject(value)) return false
+						const model: unknown = INTRINSICS.reflect.read(value, 'model')
+						const embed: unknown = INTRINSICS.reflect.read(value, 'embed')
+						const coverage: unknown = INTRINSICS.reflect.read(value, 'coverage')
+						return (
+							isEmbedderModel(model) &&
+							isFunction(embed) &&
+							(coverage === undefined || isFunction(coverage))
+						)
+					}),
+				),
+				vector: optionalGroupOption({
+					driver: optionalOption(isVectorDriver),
+					threshold: optionalOption(
+						(value): value is number =>
+							typeof value === 'number' && Number.isFinite(value) && value >= -1 && value <= 1,
+					),
+				}),
 				artifacts: optionalGroupOption({
 					on: optionalOption((value): value is EmitterHooks<MemoryArtifactManagerEventMap> =>
 						recordOf({ add: isFunction, remove: isFunction }, ['add', 'remove'])(value),

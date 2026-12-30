@@ -24,10 +24,12 @@ import type {
 } from '@src/core'
 import type { TextVectorizerInterface } from '@orkestrel/intake'
 import type { CONTESTED_REFUSAL_REASONS } from '@orkestrel/interpret'
+import type { EmbedderInterface, VectorArray, VectorErrorCode } from '@orkestrel/vector'
 import { isArray, isFunction, isObject, pickDefined } from '@orkestrel/contract'
 import { createDatabase, createInMemoryDriver, StorageRecorder } from '@orkestrel/database'
 import { computeBM25FScore, tokenizeSearchText } from '@orkestrel/intake'
 import { collectContestedFields } from '@orkestrel/interpret'
+import { VectorError } from '@orkestrel/vector'
 import {
 	createMemory,
 	DEFAULT_MEMORY_LIMIT,
@@ -123,11 +125,17 @@ export const MEMORY_PUBLIC_EXPORTS = Object.freeze([
 /** Lists the BM25F hit catalog used in `tests/fixtures/matrices/search.md`. */
 export const MEMORY_SEARCH_LEXICAL = Object.freeze(['miss', 'hit'] as const)
 
+/** Lists the embedder mode catalog used in `tests/fixtures/matrices/search.md`. */
+export const MEMORY_SEARCH_EMBEDDERS = Object.freeze(['unset', 'set'] as const)
+
 /** Lists the coverage gating modes used in `tests/fixtures/matrices/search.md`. */
 export const MEMORY_SEARCH_COVERAGE_MODES = Object.freeze(['absent', 'low', 'high'] as const)
 
-/** Lists the cosine similarity bands used in `tests/fixtures/matrices/search.md`. */
-export const MEMORY_SEARCH_COSINES = Object.freeze(['zero', 'below', 'above'] as const)
+/** Lists the vector threshold catalog used in `tests/fixtures/matrices/search.md`. */
+export const MEMORY_SEARCH_THRESHOLDS = Object.freeze(['unset', 'set'] as const)
+
+/** Lists the similarity bands used in `tests/fixtures/matrices/search.md`. */
+export const MEMORY_SEARCH_SIMILARITIES = Object.freeze(['zero', 'below', 'above'] as const)
 
 /** Lists the ordered state catalog used in `tests/fixtures/matrices/claims.md`. */
 export const MEMORY_CLAIM_STATES = Object.freeze([
@@ -2340,11 +2348,11 @@ export function buildStaticVectorizerBytes(
 
 function encodeSearchMatrixVector(
 	text: string,
-	cosine: (typeof MEMORY_SEARCH_COSINES)[number],
+	similarity: (typeof MEMORY_SEARCH_SIMILARITIES)[number],
 ): Int8Array {
-	if (cosine === 'zero') return new Int8Array([0, 0, 0, 0])
+	if (similarity === 'zero') return new Int8Array([0, 0, 0, 0])
 	const isQuery = text === 'valve' || text === 'zephyr'
-	if (cosine === 'below') {
+	if (similarity === 'below') {
 		return isQuery ? new Int8Array([100, 0, 0, 0]) : new Int8Array([50, 100, 0, 0])
 	}
 	return isQuery ? new Int8Array([100, 0, 0, 0]) : new Int8Array([100, 20, 0, 0])
@@ -2352,53 +2360,297 @@ function encodeSearchMatrixVector(
 
 function buildSearchMatrixVectorizer(
 	coverageMode: (typeof MEMORY_SEARCH_COVERAGE_MODES)[number],
-	cosine: (typeof MEMORY_SEARCH_COSINES)[number],
+	similarity: (typeof MEMORY_SEARCH_SIMILARITIES)[number],
 ): TextVectorizerInterface {
 	if (coverageMode === 'absent') {
-		return { dimension: 4, encode: (text: string) => encodeSearchMatrixVector(text, cosine) }
+		return { dimension: 4, encode: (text: string) => encodeSearchMatrixVector(text, similarity) }
 	}
 	return {
 		dimension: 4,
-		encode: (text: string) => encodeSearchMatrixVector(text, cosine),
+		encode: (text: string) => encodeSearchMatrixVector(text, similarity),
 		coverage: (): number => (coverageMode === 'low' ? 0.25 : 1),
 	}
+}
+
+function encodeSearchMatrixFloatVector(
+	text: string,
+	similarity: (typeof MEMORY_SEARCH_SIMILARITIES)[number],
+): Float32Array {
+	if (similarity === 'zero') return new Float32Array([0, 0, 0, 0])
+	const isQuery = text === 'valve' || text === 'zephyr'
+	if (isQuery) return new Float32Array([1, 0, 0, 0])
+	if (similarity === 'below') return new Float32Array([0.4, Math.sqrt(1 - 0.16), 0, 0])
+	return new Float32Array([0.5, Math.sqrt(1 - 0.25), 0, 0])
+}
+
+function readLowSearchCoverage(): number {
+	return 0.25
+}
+
+function readHighSearchCoverage(): number {
+	return 1
+}
+
+function checkSpyTableFailure(
+	op: string,
+	table: string,
+	failTable: string | undefined,
+	failOps: ReadonlySet<string>,
+	errorFactory: (() => Error) | undefined,
+): void {
+	if (failTable === table && failOps.has(op)) {
+		throw errorFactory?.() ?? new VectorError('injected driver failure', { code: 'DRIVER' })
+	}
+}
+
+class MemoryTestEmbedder implements EmbedderInterface<string> {
+	readonly model: EmbedderInterface<string>['model']
+	readonly coverage?: (input: string) => number
+	readonly #calls: string[][]
+	readonly #options:
+		| {
+				readonly encode?: (text: string, index: number) => VectorArray
+				readonly onEmbed?: (inputs: readonly string[], signal?: AbortSignal) => void | Promise<void>
+				readonly failWith?: (inputs: readonly string[]) => Error | undefined
+		  }
+		| undefined
+
+	constructor(
+		calls: string[][],
+		options?: {
+			readonly provider?: string
+			readonly id?: string
+			readonly dimension?: number
+			readonly revision?: string
+			readonly encode?: (text: string, index: number) => VectorArray
+			readonly coverage?: (text: string) => number
+			readonly onEmbed?: (inputs: readonly string[], signal?: AbortSignal) => void | Promise<void>
+			readonly failWith?: (inputs: readonly string[]) => Error | undefined
+		},
+	) {
+		const dimension = options?.dimension ?? 4
+		this.model = {
+			provider: options?.provider ?? 'test',
+			id: options?.id ?? 'test-embedder',
+			revision: options?.revision ?? 'r1',
+			dimension,
+			precision: 'float32',
+		}
+		if (options?.coverage !== undefined) this.coverage = options.coverage
+		this.#calls = calls
+		this.#options = options
+	}
+
+	async embed(
+		inputs: readonly string[],
+		embedOptions?: Parameters<EmbedderInterface<string>['embed']>[1],
+	): Promise<readonly VectorArray[]> {
+		this.#calls.push([...inputs])
+		const fault = this.#options?.failWith?.(inputs)
+		if (fault !== undefined) throw fault
+		if (this.#options?.onEmbed !== undefined) {
+			await this.#options.onEmbed(inputs, embedOptions?.signal)
+		}
+		const dimension = this.model.dimension
+		return inputs.map((text, index) => {
+			if (this.#options?.encode !== undefined) return this.#options.encode(text, index)
+			const out = new Float32Array(dimension)
+			out[0] = text.includes('valve') ? 1 : 0.5
+			out[1] = text.includes('pressure') ? 1 : 0.2
+			return out
+		})
+	}
+}
+
+/** Creates a deterministic test `EmbedderInterface<string>` tracking embed calls and optional coverage. */
+export function createMemoryTestEmbedder(options?: {
+	readonly provider?: string
+	readonly id?: string
+	readonly dimension?: number
+	readonly revision?: string
+	readonly encode?: (text: string, index: number) => VectorArray
+	readonly coverage?: (text: string) => number
+	readonly onEmbed?: (inputs: readonly string[], signal?: AbortSignal) => void | Promise<void>
+	readonly failWith?: (inputs: readonly string[]) => Error | undefined
+}): {
+	readonly embedder: EmbedderInterface<string>
+	readonly calls: string[][]
+	readonly embedCount: () => number
+} {
+	const calls: string[][] = []
+	const embedder = new MemoryTestEmbedder(calls, options)
+	return {
+		embedder,
+		calls,
+		embedCount: () => calls.reduce((total, batch) => total + batch.length, 0),
+	}
+}
+
+/** Wraps a `DriverInterface` to record operations per table and optionally inject failures. */
+export function createMemoryTableSpyDriver(
+	base: DriverInterface,
+	options?: {
+		readonly failTable?: string
+		readonly failOps?: readonly string[]
+		readonly errorFactory?: () => Error
+	},
+): {
+	readonly driver: DriverInterface
+	readonly ops: Array<{ readonly op: string; readonly table: string }>
+} {
+	const ops: Array<{ readonly op: string; readonly table: string }> = []
+	const failOps = new Set(options?.failOps ?? [])
+	const driver = new Proxy(base, {
+		get(target, property) {
+			const name = String(property)
+			if (
+				name === 'read' ||
+				name === 'write' ||
+				name === 'insert' ||
+				name === 'delete' ||
+				name === 'keys' ||
+				name === 'clear' ||
+				name === 'scan'
+			) {
+				const value = Reflect.get(target, property, target)
+				if (isFunction(value)) {
+					return (table: string, ...rest: unknown[]) => {
+						ops.push({ op: name, table })
+						checkSpyTableFailure(name, table, options?.failTable, failOps, options?.errorFactory)
+						return Reflect.apply(value, target, [table, ...rest])
+					}
+				}
+			}
+			if (name === 'batch') {
+				const value = Reflect.get(target, property, target)
+				if (isFunction(value)) {
+					return (
+						operations: ReadonlyArray<{ readonly table: string; readonly operation: string }>,
+						...rest: unknown[]
+					) => {
+						for (const entry of operations) {
+							ops.push({ op: `batch:${entry.operation}`, table: entry.table })
+							checkSpyTableFailure(
+								`batch:${entry.operation}`,
+								entry.table,
+								options?.failTable,
+								failOps,
+								options?.errorFactory,
+							)
+						}
+						return Reflect.apply(value, target, [operations, ...rest])
+					}
+				}
+			}
+			const value = Reflect.get(target, property, target)
+			return isFunction(value) ? value.bind(target) : value
+		},
+	})
+	return { driver, ops }
+}
+
+/** Throws a `VectorError` with the requested machine-readable code for boundary mapping tests. */
+export function buildMemoryVectorErrorFixture(code: VectorErrorCode): VectorError {
+	return new VectorError(`vector fault ${code}`, { code, context: { origin: code } })
 }
 
 /** Evaluates every active combination in `search.md` against live `Memory.search()`. */
 export async function buildMemorySearchMatrixCases(): Promise<readonly MatrixCase[]> {
 	const cases: MatrixCase[] = []
 	for (const lexical of MEMORY_SEARCH_LEXICAL) {
-		for (const coverageMode of MEMORY_SEARCH_COVERAGE_MODES) {
-			for (const cosine of MEMORY_SEARCH_COSINES) {
-				const memory = createMemory({
-					vectorizer: buildSearchMatrixVectorizer(coverageMode, cosine),
-				})
-				try {
-					await memory.claims.add({ subject: 'valve-17', field: 'pressure', value: '420 kPa' })
-					const queryText = lexical === 'hit' ? 'valve' : 'zephyr'
-					const result = await memory.search({ text: queryText })
-					const first = result.matches[0]
-					const strategy =
-						first === undefined
-							? 'empty'
-							: first.coverage === 0
-								? 'semanticOnly'
-								: Math.abs(first.score - 1) < 1e-9
-									? 'lexicalOnly'
-									: 'convexBlend'
-					const floorGate =
-						lexical === 'miss' && coverageMode === 'high'
-							? first === undefined
-								? 'blocked'
-								: 'passed'
-							: 'unapplicable'
-					cases.push({
-						label: `${lexical}/${coverageMode}/${cosine}`,
-						subject: { lexical, coverageMode, cosine },
-						observed: { strategy, floorGate },
-					})
-				} finally {
-					await memory.destroy()
+		for (const embedderMode of MEMORY_SEARCH_EMBEDDERS) {
+			for (const coverageMode of MEMORY_SEARCH_COVERAGE_MODES) {
+				for (const thresholdMode of MEMORY_SEARCH_THRESHOLDS) {
+					if (embedderMode === 'unset' && thresholdMode === 'set') continue
+					for (const similarity of MEMORY_SEARCH_SIMILARITIES) {
+						if (embedderMode === 'unset') {
+							const memory = createMemory({
+								vectorizer: buildSearchMatrixVectorizer(coverageMode, similarity),
+							})
+							try {
+								await memory.claims.add({
+									subject: 'valve-17',
+									field: 'pressure',
+									value: '420 kPa',
+								})
+								const queryText = lexical === 'hit' ? 'valve' : 'zephyr'
+								const result = await memory.search({ text: queryText })
+								const first = result.matches[0]
+								const strategy =
+									first === undefined
+										? 'empty'
+										: first.coverage === 0
+											? 'semanticOnly'
+											: Math.abs(first.score - 1) < 1e-9
+												? 'lexicalOnly'
+												: 'convexBlend'
+								const floorGate =
+									lexical === 'miss' && coverageMode === 'high'
+										? first === undefined
+											? 'blocked'
+											: 'passed'
+										: 'unapplicable'
+								cases.push({
+									label: `${lexical}/${embedderMode}/${coverageMode}/${thresholdMode}/${similarity}`,
+									subject: {
+										lexical,
+										embedder: embedderMode,
+										coverageMode,
+										threshold: thresholdMode,
+										similarity,
+									},
+									observed: { strategy, floorGate },
+								})
+							} finally {
+								await memory.destroy()
+							}
+							continue
+						}
+						const fixture = createMemoryTestEmbedder({
+							encode: (text) => encodeSearchMatrixFloatVector(text, similarity),
+							...(coverageMode === 'absent'
+								? {}
+								: {
+										coverage:
+											coverageMode === 'low' ? readLowSearchCoverage : readHighSearchCoverage,
+									}),
+						})
+						const memory = createMemory({
+							embedder: fixture.embedder,
+							...(thresholdMode === 'set' ? { vector: { threshold: 0.5 } } : {}),
+						})
+						try {
+							await memory.claims.add({ subject: 'valve-17', field: 'pressure', value: '420 kPa' })
+							const queryText = lexical === 'hit' ? 'valve' : 'zephyr'
+							const result = await memory.search({ text: queryText })
+							const first = result.matches[0]
+							const strategy =
+								first === undefined
+									? 'empty'
+									: fixture.embedCount() === 0
+										? 'lexicalOnly'
+										: 'rrfFusion'
+							const floorGate =
+								lexical === 'miss' && coverageMode !== 'low'
+									? first === undefined
+										? 'blocked'
+										: 'passed'
+									: 'unapplicable'
+							cases.push({
+								label: `${lexical}/${embedderMode}/${coverageMode}/${thresholdMode}/${similarity}`,
+								subject: {
+									lexical,
+									embedder: embedderMode,
+									coverageMode,
+									threshold: thresholdMode,
+									similarity,
+								},
+								observed: { strategy, floorGate },
+							})
+						} finally {
+							await memory.destroy()
+						}
+					}
 				}
 			}
 		}

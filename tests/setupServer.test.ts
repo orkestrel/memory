@@ -16,7 +16,7 @@ describe('server test setup helpers', () => {
 		expect(existsSync(join(MEMORY_WORKSPACE_ROOT, 'package.json'))).toBe(true)
 		expect(existsSync(MEMORY_MATRICES_DIRECTORY)).toBe(true)
 		expect(existsSync(MEMORY_TLA_DIRECTORY)).toBe(true)
-		expect(MEMORY_TLA_CASES).toHaveLength(3)
+		expect(MEMORY_TLA_CASES).toHaveLength(4)
 	})
 
 	it('proves SQLite lifecycle and durable reopen parity', async () => {

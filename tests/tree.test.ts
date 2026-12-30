@@ -54,9 +54,11 @@ import {
 	MEMORY_RECALL_LIMITS,
 	MEMORY_RECALL_OVERFLOWS,
 	MEMORY_RECALL_SUBJECTS,
-	MEMORY_SEARCH_COSINES,
 	MEMORY_SEARCH_COVERAGE_MODES,
+	MEMORY_SEARCH_EMBEDDERS,
 	MEMORY_SEARCH_LEXICAL,
+	MEMORY_SEARCH_SIMILARITIES,
+	MEMORY_SEARCH_THRESHOLDS,
 	MEMORY_SNAPSHOT_LIFECYCLES,
 	MEMORY_SNAPSHOT_PAYLOADS,
 	MEMORY_SNAPSHOT_SIGNALS,
@@ -196,12 +198,16 @@ describe('memory decision and transition matrices', () => {
 		const searchCases = filterMatrixDistinct(await buildMemorySearchMatrixCases())
 		const searchSubjects = buildMatrixSubjects({
 			lexical: MEMORY_SEARCH_LEXICAL,
+			embedder: MEMORY_SEARCH_EMBEDDERS,
 			coverageMode: MEMORY_SEARCH_COVERAGE_MODES,
-			cosine: MEMORY_SEARCH_COSINES,
-		})
+			threshold: MEMORY_SEARCH_THRESHOLDS,
+			similarity: MEMORY_SEARCH_SIMILARITIES,
+		}).filter((subject) => !(subject['embedder'] === 'unset' && subject['threshold'] === 'set'))
 		expect(scanMatrixUnlisted(search, 'lexical', MEMORY_SEARCH_LEXICAL)).toEqual([])
+		expect(scanMatrixUnlisted(search, 'embedder', MEMORY_SEARCH_EMBEDDERS)).toEqual([])
 		expect(scanMatrixUnlisted(search, 'coverageMode', MEMORY_SEARCH_COVERAGE_MODES)).toEqual([])
-		expect(scanMatrixUnlisted(search, 'cosine', MEMORY_SEARCH_COSINES)).toEqual([])
+		expect(scanMatrixUnlisted(search, 'threshold', MEMORY_SEARCH_THRESHOLDS)).toEqual([])
+		expect(scanMatrixUnlisted(search, 'similarity', MEMORY_SEARCH_SIMILARITIES)).toEqual([])
 		expect(scanMatrixCases(search, searchCases, 'today')).toEqual([])
 		expect(scanMatrixSilent(search, searchSubjects, 'strategy', 'today')).toEqual([])
 		expect(scanMatrixSilent(search, searchSubjects, 'floorGate', 'today')).toEqual([])
@@ -209,9 +215,11 @@ describe('memory decision and transition matrices', () => {
 		expect(
 			scanMatrixSpoken(search, [
 				[/\bmiss\b|\bhit\b/iu, ['lexical']],
+				[/\bembedder\b/iu, ['embedder']],
 				[/\bcoverageMode\b/iu, ['coverageMode']],
-				[/\bcosine\b/iu, ['cosine']],
-				[/\bfloor\b/iu, ['cosine', 'coverageMode']],
+				[/\bthreshold\b/iu, ['threshold']],
+				[/\bsimilarity\b/iu, ['similarity']],
+				[/\bfloor\b/iu, ['similarity', 'coverageMode', 'threshold']],
 			]),
 		).toEqual([])
 	})
@@ -294,16 +302,16 @@ describe('memory decision and transition matrices', () => {
 		const ungroundedSearch = replaceMatrixWhy(
 			search,
 			'search-1',
-			'miss with absent coverageMode mentions cosine floor ungrounded.',
+			'miss with unset embedder and absent coverageMode mentions similarity floor ungrounded.',
 		)
 		expect(
 			scanMatrixSpoken(ungroundedSearch, [
-				[/\bcosine\b/iu, ['cosine']],
-				[/\bfloor\b/iu, ['cosine', 'coverageMode']],
+				[/\bsimilarity\b/iu, ['similarity']],
+				[/\bfloor\b/iu, ['similarity', 'coverageMode', 'threshold']],
 			]).length,
 		).toBeGreaterThan(0)
 
-		const droppedSearch = dropMatrixRow(search, 'search-5')
+		const droppedSearch = dropMatrixRow(search, 'search-14')
 		expect(
 			scanMatrixCases(droppedSearch, await buildMemorySearchMatrixCases(), 'today').length,
 		).toBeGreaterThan(0)

@@ -9,7 +9,7 @@ import { MEMORY_ERROR_BRAND, MEMORY_ERROR_CODES } from './constants.js'
  * @remarks
  * - `DESTROYED` — an operation was attempted after `destroy()`.
  * - `LIMIT` — `limit` or `offset` violates its admitted numeric bounds, or lineage exceeded {@link MEMORY_LINEAGE_LIMIT}.
- * - `VALUE` — an invalid input payload, confidence, field path, or encoded string was supplied.
+ * - `VALUE` — an invalid input payload, confidence, field path, encoded string, embedder, vector option, or underlying vector store error was supplied.
  * - `MISSING` — a referenced grounding episode or ancestor does not exist.
  * - `SNAPSHOT` — a {@link MemorySnapshot} failed schema, ID, AGM, or referential validation.
  * - `ABORT` — an `AbortSignal` fired before or during the operation.

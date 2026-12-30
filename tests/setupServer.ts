@@ -125,6 +125,40 @@ export const MEMORY_TLA_CASES: readonly TLACase[] = Object.freeze([
 			}),
 		]),
 	}),
+	Object.freeze({
+		name: 'memoryVectorDestroy',
+		subjects: Object.freeze(['src/core/Memory.ts']),
+		deadlock: false,
+		invariants: Object.freeze([
+			'noResultAfterDestroy',
+			'noWriteAfterDestroy',
+			'noStaleCleanMarkDuringReset',
+			'diffSurvivesAbortedSync',
+		]),
+		states: 512,
+		controls: Object.freeze([
+			Object.freeze({
+				target: 'noResultAfterDestroy',
+				from: "if (state.aborted === 'yes') return\n\tif (state.storeDestroyed === 'yes') return",
+				to: "if (state.aborted === 'yes') return",
+			}),
+			Object.freeze({
+				target: 'noWriteAfterDestroy',
+				from: "if (state.searchPhase !== 'syncing' || state.aborted === 'yes' || state.syncBatch === 2) return\n\tif (state.vectorDestroyed === 'yes') return",
+				to: "if (state.searchPhase !== 'syncing' || state.aborted === 'yes' || state.syncBatch === 2) return",
+			}),
+			Object.freeze({
+				target: 'noStaleCleanMarkDuringReset',
+				from: "if (state.resetActive === 'yes' || state.searchEpoch !== state.epoch) return\n\t",
+				to: '',
+			}),
+			Object.freeze({
+				target: 'diffSurvivesAbortedSync',
+				from: "if (state.aborted === 'yes') return\n\t",
+				to: '',
+			}),
+		]),
+	}),
 ])
 
 /** Executes the full lifecycle parity suite against `:memory:` and file-reopened `SQLiteDriver`. */

@@ -37,9 +37,14 @@ import { isMemoryArtifactInput, isMemoryArtifactKey } from '../validators.js'
  */
 export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
 	readonly #store: MemoryStoreInterface
+	readonly #removeVector: ((key: string, options?: OperationOptions) => Promise<void>) | undefined
 
-	constructor(store: MemoryStoreInterface) {
+	constructor(
+		store: MemoryStoreInterface,
+		removeVector?: (key: string, options?: OperationOptions) => Promise<void>,
+	) {
 		this.#store = store
+		this.#removeVector = removeVector
 	}
 
 	get emitter(): EmitterInterface<MemoryArtifactManagerEventMap> {
@@ -257,6 +262,9 @@ export class MemoryArtifactManager implements MemoryArtifactManagerInterface {
 			}
 			const removed = await table.remove(targetId, opOptions)
 			if (removed) {
+				if (this.#removeVector !== undefined) {
+					await this.#removeVector(`artifact:${targetId}`, opOptions)
+				}
 				defer(() => {
 					this.#store.emitters.artifacts.emit('remove', targetId)
 				})

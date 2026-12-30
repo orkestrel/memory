@@ -7,6 +7,7 @@ import {
 	createMemoryDeepSnapshotFixture,
 	createMemoryFailingInsertDriver,
 	createMemoryHookedDriver,
+	createMemoryTestEmbedder,
 	expectMemoryErrorCode,
 	runMemoryReentrantEmitterCheck,
 	runMemoryRollbackCheck,
@@ -416,5 +417,36 @@ describe('memory store coordinator', () => {
 		expect(directCalls).toHaveLength(0)
 		expect((await memory.snapshot()).claims).toHaveLength(0)
 		await memory.destroy()
+	})
+
+	it('accepts unused embedder and vector options and rejects malformed shapes with VALUE', async () => {
+		const valid = createMemoryTestEmbedder()
+		const store = new MemoryStore({
+			embedder: valid.embedder,
+			vector: { driver: createInMemoryDriver(), threshold: 0.5 },
+		})
+		expect(store).toBeInstanceOf(MemoryStore)
+		await store.destroy(() => undefined)
+		await expectMemoryErrorCode(
+			() =>
+				new MemoryStore({
+					vector: { threshold: Number.NaN },
+				}),
+			'VALUE',
+		)
+		await expectMemoryErrorCode(
+			() =>
+				new MemoryStore({
+					vector: { threshold: 1.5 },
+				}),
+			'VALUE',
+		)
+		await expectMemoryErrorCode(
+			() =>
+				new MemoryStore({
+					vector: { threshold: -1.5 },
+				}),
+			'VALUE',
+		)
 	})
 })

@@ -8,6 +8,7 @@ import type {
 } from '@orkestrel/database'
 import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
 import type { TextVectorizerInterface } from '@orkestrel/intake'
+import type { EmbedderInterface } from '@orkestrel/vector'
 import type {
 	MEMORY_CLAIM_STATUSES,
 	MEMORY_EDGE_STATUSES,
@@ -440,7 +441,9 @@ export interface MemoryArtifactManagerInterface {
 	 *
 	 * @remarks
 	 * The payload is deleted. Removing version `k` guarantees the pair's watermark is at least `k`,
-	 * so the removed version number is not reused, even for a database created by v0.0.2.
+	 * so the removed version number is not reused, even for a database created by v0.0.2. When
+	 * neural vector indexing is configured, the stored vector copy is removed best-effort
+	 * immediately, and at the latest by the next `search()`.
 	 *
 	 * @param key - Target artifact key
 	 * @param options - Optional abort signal
@@ -590,12 +593,22 @@ export interface MemoryEpisodeManagerInterface {
 	add(input: MemoryEpisodeInput, options?: OperationOptions): Promise<MemoryEpisode>
 }
 
+/** Configures optional neural vector indexing for {@link MemoryOptions.vector}. */
+export interface MemoryVectorOptions {
+	/** Optional caller-owned driver backing the headered `VectorStore`; omitted uses store-owned `InMemoryDriver`. */
+	readonly driver?: DriverInterface
+	/** Optional cosine similarity cutoff in `[-1, 1]` enabling zero-lexical-hit semantic fallback; omitted leaves zero-lexical-hit queries empty. */
+	readonly threshold?: number
+}
+
 /** Configures {@link createMemory} and the {@link Memory} constructor. */
 export interface MemoryOptions {
 	readonly driver?: DriverInterface
 	readonly snapshot?: MemorySnapshot
 	readonly limit?: number
 	readonly vectorizer?: TextVectorizerInterface
+	readonly embedder?: EmbedderInterface<string>
+	readonly vector?: MemoryVectorOptions
 	readonly artifacts?: MemoryArtifactManagerOptions
 	readonly claims?: MemoryClaimManagerOptions
 	readonly edges?: MemoryEdgeManagerOptions
@@ -624,7 +637,17 @@ export interface MemoryInterface {
 	recall(query: MemoryRecallQuery): Promise<MemoryRecall>
 	/**
 	 * Searches active claims, episodes, held edges, and artifacts using fielded BM25F fused with
-	 * lexical-hit-gated signed character-hash vectors and a SimHash prefilter.
+	 * lexical-hit-gated signed character-hash vectors and a SimHash prefilter, or — when `embedder`
+	 * is configured — fixed-arity RRF (`computeReciprocalRank([lexRank, vecRank])`) over BM25F and
+	 * a headered `@orkestrel/vector` store (`metric: 'cosine'`).
+	 *
+	 * @remarks
+	 * In `embedder` mode, `query.zones` scopes the BM25F lexical arm only; `score` and `margin` are
+	 * rank-derived RRF values (not comparable to convex-blend scores); `query.floor` filters final
+	 * RRF scores; and `vector.threshold` enables zero-lexical-hit semantic fallback only when set.
+	 * The FIFO store queue is held during incremental neural sync, reopening a persistent
+	 * `vector.driver` reads stored texts through `all()`, a header `MISMATCH` requires a fresh
+	 * driver, and `VectorStore`'s initial `driver.open()` cannot be aborted mid-call.
 	 *
 	 * @param query - Search text, optional result limit, score floor, zone filter, and abort signal
 	 * @returns Deeply frozen ranked matches with margin and lexical coverage
@@ -670,6 +693,10 @@ export interface MemoryInterface {
 	/**
 	 * Replaces all stored memory tables atomically from a validated {@link MemorySnapshot}.
 	 *
+	 * @remarks
+	 * When neural vector indexing is configured, stored vector copies are reset best-effort on the
+	 * next `search()`.
+	 *
 	 * @param snapshot - Full portable snapshot to restore
 	 * @param options - Optional abort signal
 	 */
@@ -677,10 +704,20 @@ export interface MemoryInterface {
 	/**
 	 * Clears all stored rows across every memory table without destroying the instance.
 	 *
+	 * @remarks
+	 * When neural vector indexing is configured, stored vector copies are reset best-effort on the
+	 * next `search()`.
+	 *
 	 * @param options - Optional abort signal
 	 */
 	clear(options?: OperationOptions): Promise<void>
-	/** Closes the backing database, clears internal resources, and destroys every sub-manager emitter. */
+	/**
+	 * Closes the backing database, clears internal resources, and destroys every sub-manager emitter.
+	 *
+	 * @remarks
+	 * When neural vector indexing is configured, the vector store's `destroy()` starts first and
+	 * settles alongside store teardown (`store` errors take precedence).
+	 */
 	destroy(): Promise<void>
 }
 
