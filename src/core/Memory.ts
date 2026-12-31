@@ -172,6 +172,7 @@ export class Memory implements MemoryInterface {
 					}
 				>
 				readonly vectors: Int8Array
+				readonly vectorNorms: Float64Array
 				readonly simhashLo: Uint32Array
 				readonly simhashHi: Uint32Array
 				readonly gramIdf: ReadonlyMap<string, number>
@@ -841,7 +842,7 @@ export class Memory implements MemoryInterface {
 				readonly coverage: number
 			}> = []
 			const activeLen = activeTerms.length
-			const { vectors } = index
+			const { vectors, vectorNorms } = index
 			const bm25Weight = 1 - semanticWeight
 			const minScore = semanticOnly ? Math.max(floor, MEMORY_SEARCH_SEMANTIC_FLOOR) : floor
 			for (let i = 0; i < state.candCount; i += 1) {
@@ -852,13 +853,12 @@ export class Memory implements MemoryInterface {
 				const rawBm25 = marks[docIdx] === stamp ? (scores[docIdx] ?? 0) : 0
 				const normBm25 = state.maxBm25 > 0 ? rawBm25 / state.maxBm25 : 0
 				const baseOffset = docIdx * dim
-				const dot = queryNorm === 0 ? 0 : computeInt8SlabDot(queryVec, 0, vectors, baseOffset, dim)
-				const normRightSq =
-					queryNorm === 0 ? 0 : computeInt8SlabDot(vectors, baseOffset, vectors, baseOffset, dim)
-				const cosine =
-					queryNorm === 0 || normRightSq === 0
+				const docNorm = vectorNorms[docIdx] ?? 0
+				const dot =
+					queryNorm === 0 || docNorm === 0
 						? 0
-						: Math.max(0, dot / (queryNorm * Math.sqrt(normRightSq)))
+						: computeInt8SlabDot(queryVec, 0, vectors, baseOffset, dim)
+				const cosine = dot <= 0 ? 0 : dot / (queryNorm * docNorm)
 				const score = semanticOnly
 					? semanticWeight * cosine
 					: bm25Weight * normBm25 + semanticWeight * cosine
@@ -1400,6 +1400,7 @@ export class Memory implements MemoryInterface {
 			}
 		>
 		readonly vectors: Int8Array
+		readonly vectorNorms: Float64Array
 		readonly simhashLo: Uint32Array
 		readonly simhashHi: Uint32Array
 		readonly gramIdf: ReadonlyMap<string, number>
@@ -1652,6 +1653,7 @@ export class Memory implements MemoryInterface {
 				docs,
 				docByKey,
 				vectors: new Int8Array(0),
+				vectorNorms: new Float64Array(0),
 				simhashLo: new Uint32Array(0),
 				simhashHi: new Uint32Array(0),
 				gramIdf,
@@ -1718,6 +1720,7 @@ export class Memory implements MemoryInterface {
 			}
 		}
 		const vectors = new Int8Array(n * dimension)
+		const vectorNorms = new Float64Array(n)
 		const simhashLo = new Uint32Array(n)
 		const simhashHi = new Uint32Array(n)
 		const bands: Array<Map<number, number[]>> = [new Map(), new Map(), new Map(), new Map()]
@@ -1735,6 +1738,7 @@ export class Memory implements MemoryInterface {
 						: this.#encodeRecordSketch(raw.zones, dimension, gramIdf)
 			const [lo, hi] = cached !== undefined ? [cached.lo, cached.hi] : computeSimHashWords(vec)
 			vectors.set(vec, docIdx * dimension)
+			vectorNorms[docIdx] = computeVectorNorm(vec)
 			simhashLo[docIdx] = lo
 			simhashHi[docIdx] = hi
 			const chunks = [lo & 0xffff, lo >>> 16, hi & 0xffff, hi >>> 16]
@@ -1787,6 +1791,7 @@ export class Memory implements MemoryInterface {
 			docs,
 			docByKey,
 			vectors,
+			vectorNorms,
 			simhashLo,
 			simhashHi,
 			gramIdf,

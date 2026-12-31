@@ -2275,7 +2275,7 @@ export async function runMemorySearchBenchmark(): Promise<MemorySearchBenchmarkR
 		latencies.sort((a, b) => a - b)
 		const p99 =
 			latencies[Math.min(latencies.length - 1, Math.ceil(latencies.length * 0.99) - 1)] ?? 0
-		const bytesPerClaim = 256 + 8
+		const bytesPerClaim = 256 + 8 + 8
 		const meanDelta = deltas.reduce((a, b) => a + b, 0) / deltas.length
 
 		const prng = { state: 1337 }
