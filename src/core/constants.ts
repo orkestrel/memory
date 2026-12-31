@@ -48,6 +48,9 @@ export const DEFAULT_MEMORY_LIMIT = 50
 /** Holds the maximum row limit admitted by queries and recalls (500). */
 export const MAXIMUM_MEMORY_LIMIT = 500
 
+/** Holds the maximum outgoing hops a recall walks from its subjects (8). */
+export const MAXIMUM_MEMORY_HOPS = 8
+
 /** Holds the maximum ancestor hops traversed during cycle-safe artifact lineage walks (256). */
 export const MEMORY_LINEAGE_LIMIT = 256
 

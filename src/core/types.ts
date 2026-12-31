@@ -280,6 +280,8 @@ export interface MemoryCommitResult {
 export interface MemoryRecallQuery extends OperationOptions {
 	readonly subjects: readonly string[]
 	readonly limit?: number
+	/** Expands outgoing `'held'` edges up to this many hops inside the single recall snapshot (default `0`, max `MAXIMUM_MEMORY_HOPS`). */
+	readonly hops?: number
 }
 
 /**
@@ -629,9 +631,11 @@ export interface MemoryInterface {
 	 * stays in `claims` and the differing newcomer sits in `contested`. When every `'held'` claim on
 	 * the field was retracted, only `contested` carries it. A caller reading `claims` directly MUST
 	 * also inspect `contested`, `partial`, and `truncated`, or project through `recallToSubject`,
-	 * which omits every contested field.
+	 * which omits every contested field. When `hops > 0`, outgoing `'held'` edges are expanded
+	 * level by level inside this instance's single FIFO execution slot (per-`Memory` snapshot
+	 * isolation; concurrent writes from another instance or process are outside this queue).
 	 *
-	 * @param query - Subject ids, per-subject cap, and optional abort signal
+	 * @param query - Subject ids, per-subject cap, optional outgoing hop count, and optional abort signal
 	 * @returns Deeply frozen claims, contested claims, incident held edges, partial subjects, and truncation flag
 	 */
 	recall(query: MemoryRecallQuery): Promise<MemoryRecall>

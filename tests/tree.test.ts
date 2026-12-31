@@ -36,6 +36,7 @@ import {
 	buildMemoryConcurrencyScenarios,
 	buildMemoryContractionMatrixCases,
 	buildMemoryEdgesMatrixCases,
+	buildMemoryRecallHopsMatrixCases,
 	buildMemoryRecallMatrixCases,
 	buildMemorySearchMatrixCases,
 	buildMemorySnapshotMatrixCases,
@@ -51,6 +52,11 @@ import {
 	MEMORY_CONTRACTION_REFUSALS,
 	MEMORY_EDGE_EVENTS,
 	MEMORY_EDGE_STATES,
+	MEMORY_RECALL_HOPS_BUDGETS,
+	MEMORY_RECALL_HOPS_EDGE_STATUSES,
+	MEMORY_RECALL_HOPS_GRAPHS,
+	MEMORY_RECALL_HOPS_SIGNALS,
+	MEMORY_RECALL_HOPS_VALUES,
 	MEMORY_RECALL_LIMITS,
 	MEMORY_RECALL_OVERFLOWS,
 	MEMORY_RECALL_SUBJECTS,
@@ -77,17 +83,19 @@ describe('memory decision and transition matrices', () => {
 	const concurrency = readMatrix(MEMORY_MATRICES_DIRECTORY, 'concurrency')
 	const contraction = readMatrix(MEMORY_MATRICES_DIRECTORY, 'contraction')
 	const edges = readMatrix(MEMORY_MATRICES_DIRECTORY, 'edges')
+	const memoryRecallHops = readMatrix(MEMORY_MATRICES_DIRECTORY, 'memoryRecallHops')
 	const recall = readMatrix(MEMORY_MATRICES_DIRECTORY, 'recall')
 	const search = readMatrix(MEMORY_MATRICES_DIRECTORY, 'search')
 	const snapshot = readMatrix(MEMORY_MATRICES_DIRECTORY, 'snapshot')
 
-	it('discovers all eight declared matrices and verifies zero structural conflicts', () => {
+	it('discovers all nine declared matrices and verifies zero structural conflicts', () => {
 		expect(listMatrices(MEMORY_MATRICES_DIRECTORY)).toEqual([
 			'artifacts',
 			'claims',
 			'concurrency',
 			'contraction',
 			'edges',
+			'memoryRecallHops',
 			'recall',
 			'search',
 			'snapshot',
@@ -98,6 +106,7 @@ describe('memory decision and transition matrices', () => {
 			'concurrency',
 			'contraction',
 			'edges',
+			'memoryRecallHops',
 			'recall',
 			'search',
 			'snapshot',
@@ -107,6 +116,7 @@ describe('memory decision and transition matrices', () => {
 		expect(scanMatrix(concurrency)).toEqual([])
 		expect(scanMatrix(contraction)).toEqual([])
 		expect(scanMatrix(edges)).toEqual([])
+		expect(scanMatrix(memoryRecallHops)).toEqual([])
 		expect(scanMatrix(recall)).toEqual([])
 		expect(scanMatrix(search)).toEqual([])
 		expect(scanMatrix(snapshot)).toEqual([])
@@ -169,6 +179,34 @@ describe('memory decision and transition matrices', () => {
 		expect(scanMatrixSilent(artifacts, artifactSubjects, 'emitted', 'today')).toEqual([])
 		expect(scanMatrixIdle(artifacts, artifactSubjects, 'today')).toEqual([])
 		expect(scanMatrixSpoken(artifacts, [[/\bMISSING\b/u, ['op', 'parent']]])).toEqual([])
+
+		const recallHopsCases = filterMatrixDistinct(await buildMemoryRecallHopsMatrixCases())
+		const recallHopsSubjects = recallHopsCases.map((entry) => entry.subject)
+		expect(scanMatrixUnlisted(memoryRecallHops, 'hops', MEMORY_RECALL_HOPS_VALUES)).toEqual([])
+		expect(scanMatrixUnlisted(memoryRecallHops, 'graph', MEMORY_RECALL_HOPS_GRAPHS)).toEqual([])
+		expect(
+			scanMatrixUnlisted(memoryRecallHops, 'edgeStatus', MEMORY_RECALL_HOPS_EDGE_STATUSES),
+		).toEqual([])
+		expect(scanMatrixUnlisted(memoryRecallHops, 'budget', MEMORY_RECALL_HOPS_BUDGETS)).toEqual([])
+		expect(scanMatrixUnlisted(memoryRecallHops, 'signal', MEMORY_RECALL_HOPS_SIGNALS)).toEqual([])
+		expect(scanMatrixCases(memoryRecallHops, recallHopsCases, 'today')).toEqual([])
+		expect(scanMatrixSilent(memoryRecallHops, recallHopsSubjects, 'outcome', 'today')).toEqual([])
+		expect(scanMatrixSilent(memoryRecallHops, recallHopsSubjects, 'remoteClaims', 'today')).toEqual(
+			[],
+		)
+		expect(
+			scanMatrixSilent(memoryRecallHops, recallHopsSubjects, 'retractedLeaked', 'today'),
+		).toEqual([])
+		expect(scanMatrixSilent(memoryRecallHops, recallHopsSubjects, 'truncated', 'today')).toEqual([])
+		expect(scanMatrixSilent(memoryRecallHops, recallHopsSubjects, 'errorCode', 'today')).toEqual([])
+		expect(scanMatrixIdle(memoryRecallHops, recallHopsSubjects, 'today')).toEqual([])
+		expect(
+			scanMatrixSpoken(memoryRecallHops, [
+				[/\bVALUE\b/u, ['hops']],
+				[/\bABORT\b/u, ['signal']],
+				[/\bcapped\b/u, ['budget']],
+			]),
+		).toEqual([])
 
 		const recallCases = filterMatrixDistinct(await buildMemoryRecallMatrixCases())
 		const recallSubjects = recallCases.map((entry) => entry.subject)
@@ -314,6 +352,33 @@ describe('memory decision and transition matrices', () => {
 		const droppedSearch = dropMatrixRow(search, 'search-14')
 		expect(
 			scanMatrixCases(droppedSearch, await buildMemorySearchMatrixCases(), 'today').length,
+		).toBeGreaterThan(0)
+
+		const hopCases = await buildMemoryRecallHopsMatrixCases()
+		const hopSubjects = hopCases.map((entry) => entry.subject)
+		expect(
+			scanMatrix(appendMatrixConflict(memoryRecallHops, 'memoryRecallHops-5', 'truncated', 'yes'))
+				.length,
+		).toBeGreaterThan(0)
+		expect(
+			scanMatrixUnlisted(memoryRecallHops, 'hops', [...MEMORY_RECALL_HOPS_VALUES, 'unbounded']),
+		).toHaveLength(1)
+		expect(
+			scanMatrixIdle(memoryRecallHops, hopSubjects.slice(0, 1), 'today').length,
+		).toBeGreaterThan(0)
+		expect(
+			scanMatrixSpoken(
+				replaceMatrixWhy(
+					memoryRecallHops,
+					'memoryRecallHops-3',
+					'Zero hops mentions capped budget.',
+				),
+				[[/\bcapped\b/u, ['budget']]],
+			).length,
+		).toBeGreaterThan(0)
+		expect(
+			scanMatrixCases(dropMatrixRow(memoryRecallHops, 'memoryRecallHops-6'), hopCases, 'today')
+				.length,
 		).toBeGreaterThan(0)
 	})
 })

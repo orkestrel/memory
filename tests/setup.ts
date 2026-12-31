@@ -53,6 +53,7 @@ export const MEMORY_PUBLIC_EXPORTS = Object.freeze([
 	'MEMORY_SEARCH_SEMANTIC_FLOOR',
 	'DEFAULT_MEMORY_LIMIT',
 	'MAXIMUM_MEMORY_LIMIT',
+	'MAXIMUM_MEMORY_HOPS',
 	'MEMORY_LINEAGE_LIMIT',
 	'MEMORY_ERROR_BRAND',
 	'MEMORY_TABLES',
@@ -2646,6 +2647,123 @@ export async function buildMemorySearchMatrixCases(): Promise<readonly MatrixCas
 									similarity,
 								},
 								observed: { strategy, floorGate },
+							})
+						} finally {
+							await memory.destroy()
+						}
+					}
+				}
+			}
+		}
+	}
+	return cases
+}
+
+/** Lists the `hops` catalog used in `tests/fixtures/matrices/memoryRecallHops.md`. */
+export const MEMORY_RECALL_HOPS_VALUES = Object.freeze(['invalid', 'zero', 'bounded'] as const)
+
+/** Lists the `graph` catalog used in `tests/fixtures/matrices/memoryRecallHops.md`. */
+export const MEMORY_RECALL_HOPS_GRAPHS = Object.freeze(['chain', 'cyclic'] as const)
+
+/** Lists the `edgeStatus` catalog used in `tests/fixtures/matrices/memoryRecallHops.md`. */
+export const MEMORY_RECALL_HOPS_EDGE_STATUSES = Object.freeze(['held', 'retracted'] as const)
+
+/** Lists the `budget` catalog used in `tests/fixtures/matrices/memoryRecallHops.md`. */
+export const MEMORY_RECALL_HOPS_BUDGETS = Object.freeze(['within', 'capped'] as const)
+
+/** Lists the `signal` catalog used in `tests/fixtures/matrices/memoryRecallHops.md`. */
+export const MEMORY_RECALL_HOPS_SIGNALS = Object.freeze(['clear', 'aborted'] as const)
+
+/** Evaluates `memoryRecallHops.md` cases against live `Memory.recall`. */
+export async function buildMemoryRecallHopsMatrixCases(): Promise<readonly MatrixCase[]> {
+	const cases: MatrixCase[] = []
+	for (const hopsMode of MEMORY_RECALL_HOPS_VALUES) {
+		for (const graph of MEMORY_RECALL_HOPS_GRAPHS) {
+			for (const edgeStatus of MEMORY_RECALL_HOPS_EDGE_STATUSES) {
+				for (const budget of MEMORY_RECALL_HOPS_BUDGETS) {
+					for (const signalMode of MEMORY_RECALL_HOPS_SIGNALS) {
+						if (hopsMode === 'invalid' && signalMode === 'aborted') continue
+						if (hopsMode === 'zero' && signalMode === 'aborted') continue
+						if (edgeStatus === 'retracted' && budget === 'capped') continue
+						const memory = createMemory()
+						try {
+							const bridge = await memory.edges.add({
+								source: 'person:alice',
+								label: 'owns',
+								target: 'service:billing',
+							})
+							await memory.edges.add({
+								source: 'service:billing',
+								label: 'dependsOn',
+								target: 'db:ledger',
+							})
+							if (graph === 'cyclic') {
+								await memory.edges.add({
+									source: 'db:ledger',
+									label: 'calls',
+									target: 'service:billing',
+								})
+							}
+							await memory.claims.add({
+								subject: 'db:ledger',
+								field: 'engine',
+								value: 'postgres-16',
+							})
+							if (edgeStatus === 'retracted') await memory.edges.retract(bridge.id)
+							const controller = new AbortController()
+							if (signalMode === 'aborted') controller.abort('stop')
+							const hops = hopsMode === 'invalid' ? 9 : hopsMode === 'zero' ? 0 : 3
+							const limit = budget === 'capped' ? 1 : 20
+							const outcomeBox: {
+								outcome: string
+								remoteClaims: string
+								retractedLeaked: string
+								truncated: string
+								errorCode: string
+							} = {
+								outcome: 'expanded',
+								remoteClaims: 'absent',
+								retractedLeaked: 'no',
+								truncated: 'no',
+								errorCode: 'absent',
+							}
+							try {
+								const result = await memory.recall({
+									subjects: ['person:alice'],
+									hops,
+									limit,
+									signal: controller.signal,
+								})
+								outcomeBox.outcome = hops === 0 ? 'seedOnly' : 'expanded'
+								outcomeBox.remoteClaims = result.claims.some(
+									(claim) => claim.subject === 'db:ledger',
+								)
+									? 'present'
+									: 'absent'
+								outcomeBox.retractedLeaked =
+									edgeStatus === 'retracted' && result.subjects.includes('service:billing')
+										? 'yes'
+										: 'no'
+								outcomeBox.truncated = result.truncated ? 'yes' : 'no'
+								outcomeBox.errorCode = 'absent'
+							} catch (error) {
+								const code = isMemoryError(error) ? error.code : 'UNKNOWN'
+								outcomeBox.outcome = code === 'ABORT' ? 'aborted' : 'refused'
+								outcomeBox.remoteClaims = 'none'
+								outcomeBox.retractedLeaked = 'none'
+								outcomeBox.truncated = 'none'
+								outcomeBox.errorCode = code
+							}
+							cases.push({
+								label: `${hopsMode}/${graph}/${edgeStatus}/${budget}/${signalMode}`,
+								subject: {
+									hops: hopsMode,
+									graph,
+									edgeStatus,
+									budget,
+									signal: signalMode,
+								},
+								observed: { ...outcomeBox },
 							})
 						} finally {
 							await memory.destroy()

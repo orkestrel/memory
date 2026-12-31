@@ -1453,3 +1453,131 @@ describe('memory facade', () => {
 		await firstDestroy
 	})
 })
+
+describe('Memory.recall multi-hop BFS', () => {
+	it('expands outgoing held edges deterministically across hops, terminates cycles, and excludes retracted bridges', async () => {
+		const forward = createMemory()
+		const reverse = createMemory()
+		const edges: ReadonlyArray<readonly [string, string, string]> = [
+			['person:alice', 'owns', 'service:billing'],
+			['service:billing', 'dependsOn', 'db:ledger'],
+			['db:ledger', 'hostedIn', 'region:us-east-1'],
+			['person:bob', 'owns', 'service:auth'],
+			['service:auth', 'dependsOn', 'db:sessions'],
+			['db:sessions', 'hostedIn', 'region:eu-west-1'],
+			['service:billing', 'calls', 'service:auth'],
+			['service:auth', 'calls', 'service:billing'],
+		]
+		for (const [source, label, target] of edges) {
+			await forward.edges.add({ source, label, target })
+		}
+		for (const [source, label, target] of [...edges].reverse()) {
+			await reverse.edges.add({ source, label, target })
+		}
+		const deadForward = await forward.edges.add({
+			source: 'person:alice',
+			label: 'owns',
+			target: 'service:legacy',
+		})
+		await forward.edges.add({ source: 'service:legacy', label: 'dependsOn', target: 'db:legacy' })
+		await forward.edges.retract(deadForward.id)
+		await forward.claims.add({ subject: 'region:us-east-1', field: 'compliance', value: 'fedramp' })
+		await forward.claims.add({ subject: 'db:ledger', field: 'engine', value: 'postgres-16' })
+		await forward.claims.add({ subject: 'db:legacy', field: 'engine', value: 'mysql-5' })
+		await reverse.claims.add({ subject: 'region:us-east-1', field: 'compliance', value: 'fedramp' })
+		await reverse.claims.add({ subject: 'db:ledger', field: 'engine', value: 'postgres-16' })
+
+		const hop0 = await forward.recall({ subjects: ['person:alice'], hops: 0 })
+		expect(hop0.subjects).toEqual(['person:alice'])
+		expect(hop0.claims).toEqual([])
+		expect(hop0.truncated).toBe(false)
+
+		const hop1 = await forward.recall({ subjects: ['person:alice'], hops: 1 })
+		expect(hop1.subjects).toEqual(['person:alice', 'service:billing'])
+		expect(hop1.claims).toEqual([])
+		expect(hop1.truncated).toBe(false)
+
+		const hop2 = await forward.recall({ subjects: ['person:alice'], hops: 2 })
+		expect(hop2.subjects).toEqual(['person:alice', 'service:billing', 'db:ledger', 'service:auth'])
+		expect(
+			hop2.claims.map((claim) => `${claim.subject}.${claim.field}=${String(claim.value)}`),
+		).toEqual(['db:ledger.engine=postgres-16'])
+		expect(hop2.truncated).toBe(false)
+
+		const hop3 = await forward.recall({ subjects: ['person:alice'], hops: 3 })
+		expect(hop3.subjects).toEqual([
+			'person:alice',
+			'service:billing',
+			'db:ledger',
+			'service:auth',
+			'db:sessions',
+			'region:us-east-1',
+		])
+		expect(
+			hop3.claims.map((claim) => `${claim.subject}.${claim.field}=${String(claim.value)}`),
+		).toEqual(['db:ledger.engine=postgres-16', 'region:us-east-1.compliance=fedramp'])
+		expect(hop3.subjects).not.toContain('service:legacy')
+		expect(hop3.subjects).not.toContain('db:legacy')
+		expect(hop3.truncated).toBe(false)
+
+		const hop3Reverse = await reverse.recall({ subjects: ['person:alice'], hops: 3 })
+		expect(hop3Reverse.subjects).toEqual(hop3.subjects)
+		expect(hop3Reverse.claims.map((claim) => claim.value)).toEqual(
+			hop3.claims.map((claim) => claim.value),
+		)
+
+		await forward.destroy()
+		await reverse.destroy()
+	})
+
+	it('sets truncated only when the subject cap drops an unvisited target, marks partial on out-edge overflow, validates hops, and honors abort', async () => {
+		const memory = createMemory()
+		await memory.edges.add({ source: 's1', label: 'to', target: 's2' })
+		const exactCap = await memory.recall({ subjects: ['s1'], limit: 2, hops: 2 })
+		expect(exactCap.subjects).toEqual(['s1', 's2'])
+		expect(exactCap.truncated).toBe(false)
+
+		const zeroBudgetDrop = await memory.recall({ subjects: ['s1'], limit: 1, hops: 1 })
+		expect(zeroBudgetDrop.subjects).toEqual(['s1'])
+		expect(zeroBudgetDrop.truncated).toBe(true)
+
+		await memory.edges.add({ source: 's1', label: 'to', target: 's3' })
+		await memory.edges.add({ source: 's1', label: 'to', target: 's4' })
+		const edgeOverflow = await memory.recall({ subjects: ['s1'], limit: 2, hops: 1 })
+		expect(edgeOverflow.partial).toContain('s1')
+		expect(edgeOverflow.truncated).toBe(true)
+
+		for (const bad of [-1, 1.5, 9, -0, Number.NaN, '2']) {
+			await expectMemoryErrorCode(
+				() => Reflect.apply(memory.recall, memory, [{ subjects: ['s1'], hops: bad }]),
+				'VALUE',
+			)
+		}
+		const controller = createSignal()
+		controller.controller.abort('stop')
+		await expectMemoryErrorCode(
+			() => memory.recall({ subjects: ['s1'], hops: 2, signal: controller.signal }),
+			'ABORT',
+		)
+		await memory.destroy()
+	})
+
+	it('keeps multi-hop recall atomic relative to a queued edge retraction inside one Memory instance', async () => {
+		const memory = createMemory()
+		const first = await memory.edges.add({ source: 'a', label: 'go', target: 'b' })
+		await memory.edges.add({ source: 'b', label: 'go', target: 'c' })
+		await memory.claims.add({ subject: 'c', field: 'state', value: 'reached' })
+
+		const [atomicRecall] = await Promise.all([
+			memory.recall({ subjects: ['a'], hops: 2 }),
+			memory.edges.retract(first.id),
+		])
+		expect(atomicRecall.subjects).toEqual(['a', 'b', 'c'])
+		expect(atomicRecall.claims.map((claim) => claim.value)).toEqual(['reached'])
+
+		const afterRetract = await memory.recall({ subjects: ['a'], hops: 2 })
+		expect(afterRetract.subjects).toEqual(['a'])
+		expect(afterRetract.claims).toEqual([])
+		await memory.destroy()
+	})
+})

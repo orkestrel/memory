@@ -92,6 +92,7 @@ import {
 	hydrateMemoryEpisode,
 } from './cloners.js'
 import {
+	MAXIMUM_MEMORY_HOPS,
 	MAXIMUM_MEMORY_LIMIT,
 	MEMORY_SEARCH_ALPHA,
 	MEMORY_SEARCH_COVERAGE_FLOOR,
@@ -437,15 +438,20 @@ export class Memory implements MemoryInterface {
 					(value): value is number =>
 						isNonNegativeInteger(value) && value >= 1 && value <= MAXIMUM_MEMORY_LIMIT,
 				),
+				hops: optionalOption(
+					(value): value is number =>
+						isNonNegativeInteger(value) && !Object.is(value, -0) && value <= MAXIMUM_MEMORY_HOPS,
+				),
 				signal: optionalOption((value): value is AbortSignal => isInstance(value, AbortSignal)),
 			},
 			{ door: 'Memory.recall', refuse: (fault) => this.#store.refuse(fault) },
 		)
-		const subjects = [...new Set(resolved.subjects)]
+		const seeds = [...new Set(resolved.subjects)]
+		const hops = resolved.hops ?? 0
 		const cap = this.#store.bound(resolved.limit)
 		const opOptions = resolved.signal === undefined ? undefined : { signal: resolved.signal }
 		return this.#store.execute(async (db) => {
-			if (subjects.length === 0) {
+			if (seeds.length === 0) {
 				return this.#store.freeze({
 					subjects: [],
 					claims: [],
@@ -457,6 +463,57 @@ export class Memory implements MemoryInterface {
 			}
 			const claimsTable = db.table('claims')
 			const edgesTable = db.table('edges')
+			const subjects: string[] = [...seeds]
+			const visitedSet = new Set<string>(seeds)
+			const cachedOutEdges = new Map<string, Array<RowOf<typeof MEMORY_TABLES.edges>>>()
+			const overflowedOut = new Set<string>()
+			const hopTruncated = { value: false }
+			if (hops > 0) {
+				const subjectCap = Math.max(seeds.length, cap)
+				const state = { depth: 0, frontier: [...seeds] }
+				while (state.depth < hops && state.frontier.length > 0) {
+					this.#store.check(resolved.signal)
+					const candidates = new Set<string>()
+					for (const source of state.frontier) {
+						const outRows = await edgesTable.records(
+							{
+								conditions: [
+									{ column: 'source', operator: 'equals', values: [source], connector: 'and' },
+									{ column: 'status', operator: 'equals', values: ['held'], connector: 'and' },
+								],
+								order: [
+									{ column: 'target', direction: 'ascending' },
+									{ column: 'label', direction: 'ascending' },
+									{ column: 'id', direction: 'ascending' },
+								],
+								limit: cap + 1,
+							},
+							opOptions,
+						)
+						if (outRows.length > cap) overflowedOut.add(source)
+						const kept = outRows.slice(0, cap)
+						cachedOutEdges.set(source, kept)
+						for (const edge of kept) {
+							if (!visitedSet.has(edge.target)) candidates.add(edge.target)
+						}
+					}
+					const sortedTargets = [...candidates].sort((left, right) =>
+						comparePrimitives(left, right),
+					)
+					const nextFrontier: string[] = []
+					for (const target of sortedTargets) {
+						if (visitedSet.size < subjectCap) {
+							visitedSet.add(target)
+							subjects.push(target)
+							nextFrontier.push(target)
+						} else {
+							hopTruncated.value = true
+						}
+					}
+					state.frontier = nextFrontier
+					state.depth += 1
+				}
+			}
 			const rawClaims: Array<RowOf<typeof MEMORY_TABLES.claims>> = []
 			const rawContested: Array<RowOf<typeof MEMORY_TABLES.claims>> = []
 			const mergedEdges = new Map<string, MemoryEdge>()
@@ -490,20 +547,25 @@ export class Memory implements MemoryInterface {
 					},
 					opOptions,
 				)
-				if (heldRows.length > cap || contestedRows.length > cap) partial.push(subject)
+				if (heldRows.length > cap || contestedRows.length > cap || overflowedOut.has(subject)) {
+					partial.push(subject)
+				}
 				rawClaims.push(...heldRows.slice(0, cap))
 				rawContested.push(...contestedRows.slice(0, cap))
-				const outEdges = await edgesTable.records(
-					{
-						conditions: [
-							{ column: 'source', operator: 'equals', values: [subject], connector: 'and' },
-							{ column: 'status', operator: 'equals', values: ['held'], connector: 'and' },
-						],
-						order: [{ column: 'id', direction: 'ascending' }],
-						limit: cap + 1,
-					},
-					opOptions,
-				)
+				const cachedOut = hops > 0 ? cachedOutEdges.get(subject) : undefined
+				const outEdges =
+					cachedOut ??
+					(await edgesTable.records(
+						{
+							conditions: [
+								{ column: 'source', operator: 'equals', values: [subject], connector: 'and' },
+								{ column: 'status', operator: 'equals', values: ['held'], connector: 'and' },
+							],
+							order: [{ column: 'id', direction: 'ascending' }],
+							limit: cap + 1,
+						},
+						opOptions,
+					))
 				const inEdges = await edgesTable.records(
 					{
 						conditions: [
@@ -527,7 +589,7 @@ export class Memory implements MemoryInterface {
 			const sortedEdges = [...mergedEdges.values()].sort((left, right) =>
 				comparePrimitives(left.id, right.id),
 			)
-			const truncated = partial.length > 0 || sortedEdges.length > cap
+			const truncated = partial.length > 0 || sortedEdges.length > cap || hopTruncated.value
 			const edges = sortedEdges.slice(0, cap)
 			return this.#store.freeze({ subjects, claims, contested, edges, partial, truncated })
 		}, opOptions)

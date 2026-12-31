@@ -1,5 +1,6 @@
 import {
 	DEFAULT_MEMORY_LIMIT,
+	MAXIMUM_MEMORY_HOPS,
 	MAXIMUM_MEMORY_LIMIT,
 	MEMORY_CLAIM_STATUSES,
 	MEMORY_EDGE_STATUSES,
@@ -26,6 +27,7 @@ describe('memory constants', () => {
 		expect(MEMORY_EDGE_STATUSES).toEqual(['held', 'retracted'])
 		expect(DEFAULT_MEMORY_LIMIT).toBe(50)
 		expect(MAXIMUM_MEMORY_LIMIT).toBe(500)
+		expect(MAXIMUM_MEMORY_HOPS).toBe(8)
 		expect(MEMORY_LINEAGE_LIMIT).toBe(256)
 		expect(MEMORY_ERROR_BRAND).toBe(Symbol.for('@orkestrel/memory.MemoryError'))
 	})
